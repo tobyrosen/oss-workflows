@@ -425,6 +425,29 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
+          package-manager-cache: false
+
+      - name: Install Node dependencies for pre-commit
+        id: hooks-node-install
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' }}
+        run: &install-node-dependencies |
+          if [[ -f pnpm-lock.yaml ]]; then
+            manager=pnpm
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [[ -f bun.lock || -f bun.lockb ]]; then
+            manager=bun
+            npm install --global bun
+            bun install --frozen-lockfile
+          elif [[ -f yarn.lock ]]; then
+            manager=yarn
+            corepack enable
+            if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile; else yarn install --immutable; fi
+          else
+            manager=npm
+            if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then npm ci; else npm install; fi
+          fi
+          echo "manager=$manager" >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust for pre-commit
         id: hooks-rust
@@ -433,7 +456,7 @@ jobs:
 
       - name: Install pre-commit
         id: hooks-install
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-node-install.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         run: |
           hooks="$RUNNER_TEMP/fleet-ci-hooks"
           uv venv --no-config --python "$FLEET_CI_PYTHON" --clear "$hooks"
@@ -442,25 +465,15 @@ jobs:
 
       - name: Structural and safety hooks
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' }}
-        env: &style-hooks
-          STYLE_HOOKS: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,markdownlint-fix,markdownlint-cli2,typos,ruff-format,prettier,rustfmt
+        env:
+          SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,typos,ruff,ruff-format,pyright,prettier,eslint,rustfmt,clippy
         run: |
-          SKIP="$STYLE_HOOKS,ruff,ruff-check,pyright,eslint,tsc,clippy" \
-            pre-commit run --all-files --show-diff-on-failure
+          PATH="$PATH:$PWD/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --all-files --show-diff-on-failure
 
-      - name: Formatting, Markdown, whitespace and typos hooks (advisory)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' }}
-        env: *style-hooks
+      - name: All pre-commit hooks (advisory)
+        if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' }}
         continue-on-error: true
-        run: |
-          IFS=, read -ra hooks <<< "$STYLE_HOOKS"
-          status=0
-          for hook in "${hooks[@]}"; do
-            if grep -Eq "^[[:space:]]*-[[:space:]]*id:[[:space:]]*['\"]?${hook}['\"]?([[:space:]]|$)" .pre-commit-config.yaml; then
-              pre-commit run "$hook" --all-files --show-diff-on-failure || status=$?
-            fi
-          done
-          exit "$status"
+        run: PATH="$PATH:$PWD/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --all-files --show-diff-on-failure
 
       - name: Check patch whitespace (advisory)
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
@@ -649,24 +662,7 @@ jobs:
         id: node-install
         if: ${{ !cancelled() && steps.node-setup.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
-        run: |
-          if [[ -f pnpm-lock.yaml ]]; then
-            manager=pnpm
-            corepack enable
-            pnpm install --frozen-lockfile
-          elif [[ -f bun.lock || -f bun.lockb ]]; then
-            manager=bun
-            npm install --global bun
-            bun install --frozen-lockfile
-          elif [[ -f yarn.lock ]]; then
-            manager=yarn
-            corepack enable
-            if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile; else yarn install --immutable; fi
-          else
-            manager=npm
-            if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then npm ci; else npm install; fi
-          fi
-          echo "manager=$manager" >> "$GITHUB_OUTPUT"
+        run: *install-node-dependencies
 
       - name: ESLint
         id: eslint
