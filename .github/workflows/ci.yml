@@ -358,7 +358,7 @@ jobs:
           (
             unset SOCKET_CLI_API_TOKEN
             cd "$socket_dir"
-            npm install --global --ignore-scripts --prefix "$socket_dir" socket@1.1.147
+            npm install --global --prefix "$socket_dir" socket@1.1.147
           )
           XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
             "$socket_dir/bin/socket" scan create \
