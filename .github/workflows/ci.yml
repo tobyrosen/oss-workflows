@@ -319,18 +319,17 @@ jobs:
             --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
             ./
 
-      - name: Remove temporary OSV-Scanner configs
-        if: ${{ !cancelled() && steps.osv-config.outputs.directory != '' }}
-        env:
-          OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
-        run: rm -rf -- "$OSV_CONFIG_DIR"
-
       - name: Set up uv
         id: uv-setup
         if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.fixture == '') }}
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: false
+
+      - name: Bandit
+        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && steps.project.outputs.python == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: uvx --no-config --python 3.12 bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll
 
       - name: Semgrep baseline and repository rules
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
@@ -508,36 +507,6 @@ jobs:
           fi
           rm -rf -- "$SCAN_POLICY"
 
-      - name: Explain why Socket is skipped on pull requests
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        run: echo "::notice::Socket runs on push and schedule because manifest selection and generation require a trusted checkout"
-
-      - name: Socket supply-chain scan (blocking when configured)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'push' || github.event_name == 'schedule') }}
-        env:
-          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
-            echo "Socket scan skipped because no API key was provided by the caller"
-            exit 0
-          fi
-          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
-          trap 'rm -rf -- "$socket_dir"' EXIT
-          (
-            unset SOCKET_CLI_API_TOKEN
-            cd "$socket_dir"
-            npm install --global --prefix "$socket_dir" socket@1.1.147
-          )
-          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
-            "$socket_dir/bin/socket" scan create \
-              --org=demo-i61vr \
-              --report \
-              --report-level=error \
-              --no-interactive \
-              --repo="${GITHUB_REPOSITORY#*/}" \
-              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
-              .
-
       - name: Check commit messages for session links
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
         env:
@@ -622,13 +591,95 @@ jobs:
           echo "::error::The caller must provide .pre-commit-config.yaml"
           exit 1
 
-      - name: Set up Node for pre-commit
+      - name: Set up Node for audit and pre-commit
         id: hooks-node
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.project.outputs.js == 'true' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
           package-manager-cache: false
+
+      - name: Audit Node dependencies
+        id: node-audit
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' }}
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.directory }}
+          OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
+        run: |
+          snapshot=$(mktemp -d "$RUNNER_TEMP/fleet-ci-node-audit.XXXXXX")
+          trap 'rm -rf -- "$snapshot"' EXIT
+          git checkout-index --all --prefix="$snapshot/"
+          cd "$snapshot/$PROJECT_DIR"
+          if [[ -f pnpm-lock.yaml ]]; then
+            corepack enable
+            pnpm audit --audit-level=high
+          elif [[ -f bun.lock || -f bun.lockb ]]; then
+            (cd "$RUNNER_TEMP" && npm install --global bun)
+            bun audit --audit-level=high
+          elif [[ -f yarn.lock ]]; then
+            echo "Yarn lockfiles are audited by OSV-Scanner"
+          else
+            if [[ ! -f package-lock.json && ! -f npm-shrinkwrap.json ]]; then
+              npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit
+              if [[ -n "$OSV_CONFIG_DIR" ]]; then
+                cp -- package-lock.json "$GITHUB_WORKSPACE/$OSV_CONFIG_DIR/package-lock.json"
+                echo "generated-lock=true" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            npm audit --audit-level=high --package-lock=true --ignore-scripts
+          fi
+
+      - name: Scan generated npm lock with OSV-Scanner
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.node-audit.outputs.generated-lock == 'true' }}
+        uses: *osv-scanner
+        with:
+          scan-args: |-
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/base.toml
+            --lockfile ./${{ steps.osv-config.outputs.directory }}/package-lock.json
+
+      - name: Scan generated npm lock with proposed OSV-Scanner config
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.changed == 'true' && steps.node-audit.outputs.generated-lock == 'true' }}
+        uses: *osv-scanner
+        with:
+          scan-args: |-
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
+            --lockfile ./${{ steps.osv-config.outputs.directory }}/package-lock.json
+
+      - name: Remove temporary OSV-Scanner inputs
+        if: ${{ always() && steps.osv-config.outputs.directory != '' }}
+        env:
+          OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
+        run: rm -rf -- "$OSV_CONFIG_DIR"
+
+      - name: Explain why Socket is skipped on pull requests
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: echo "::notice::Socket runs on push and schedule because manifest selection and generation require a trusted checkout"
+
+      - name: Socket supply-chain scan (blocking when configured)
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'push' || github.event_name == 'schedule') }}
+        env:
+          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
+            echo "Socket scan skipped because no API key was provided by the caller"
+            exit 0
+          fi
+          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
+          trap 'rm -rf -- "$socket_dir"' EXIT
+          (
+            unset SOCKET_CLI_API_TOKEN
+            cd "$socket_dir"
+            npm install --global --prefix "$socket_dir" socket@1.1.147
+          )
+          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
+            "$socket_dir/bin/socket" scan create \
+              --org=demo-i61vr \
+              --report \
+              --report-level=error \
+              --no-interactive \
+              --repo="${GITHUB_REPOSITORY#*/}" \
+              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+              .
 
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
@@ -780,7 +831,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-audit.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
         run: |
-          tools=(ruff pytest pytest-cov bandit)
+          tools=(ruff pytest pytest-cov)
           if [[ -f pyrightconfig.json ]] ||
              { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pyright\]' pyproject.toml; }; then
             tools+=(pyright)
@@ -827,13 +878,6 @@ jobs:
             echo "::error::Pytest collected zero tests"
           fi
           exit "$status"
-
-      - name: Bandit
-        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
-        working-directory: ${{ steps.project.outputs.directory }}
-        run: |
-          export PATH="$PWD/.venv/bin:$PATH"
-          bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll
 
       - name: Ruff format (advisory)
         id: format
@@ -1021,24 +1065,6 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
-      - name: Audit Node dependencies
-        id: node-audit
-        if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
-        working-directory: ${{ steps.project.outputs.directory }}
-        env: *node-manager
-        run: |
-          case "$PACKAGE_MANAGER" in
-            npm)
-              if [[ ! -f package-lock.json && ! -f npm-shrinkwrap.json ]]; then
-                npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit
-              fi
-              npm audit --audit-level=high --package-lock=true --ignore-scripts
-              ;;
-            pnpm) pnpm audit --audit-level=high ;;
-            bun) bun audit --audit-level=high ;;
-            yarn) echo "Yarn lockfiles are audited by OSV-Scanner" ;;
-          esac
-
       - name: Prettier (advisory)
         id: prettier
         if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
@@ -1205,6 +1231,7 @@ jobs:
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
             # Composer forwards the extra argument to a direct PHPUnit command.
+            # shellcheck disable=SC2016
             if php -r '
               $script = json_decode(file_get_contents("composer.json"), true)["scripts"]["test"];
               if (is_array($script) && count($script) === 1) { $script = reset($script); }
