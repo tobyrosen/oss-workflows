@@ -180,13 +180,10 @@ jobs:
           tar -xzf "$download/$archive" -C "$download" gitleaks
           args=(--no-banner --redact --exit-code 1)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            # Discover gitleaks config and fingerprints in the base checkout, but read the proposed Git history.
-            export GIT_DIR
-            GIT_DIR=$(git rev-parse --absolute-git-dir)
+            # Resolve config, fingerprints and diff attributes with the base worktree's own index.
             cd "$SCAN_POLICY/base"
-            export GIT_WORK_TREE="$PWD"
             unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
-            args+=(--ignore-gitleaks-allow)
+            args+=(--ignore-gitleaks-allow --log-opts="--full-history --all --no-ext-diff --no-textconv $GITHUB_SHA")
           fi
           "$download/gitleaks" git "${args[@]}" .
 
