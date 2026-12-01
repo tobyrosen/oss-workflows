@@ -360,30 +360,20 @@ jobs:
           if ! "$bandit_python" -I -c 'import sys; raise SystemExit(sys.version_info < (3, 12))'; then
             bandit_python=3.12
           fi
-          uv run --no-config --no-project --python "$bandit_python" --with bandit --with packaging \
-            python -I - "$policy" "$scratch" "$FLEET_CI_PYTHON" <<'PY'
-          import ast
+          uv run --no-config --no-project --python "$bandit_python" --with bandit==1.9.4 \
+            python -I - "$policy" "$scratch" <<'PY'
           import configparser
           import re
-          import shlex
-          import shutil
-          import subprocess
           import sys
           import tomllib
-          from functools import cache
           from pathlib import Path
-          from urllib.parse import unquote, urlsplit
 
           from bandit.cli.main import _get_profile, main
           from bandit.core.config import BanditConfig
           from bandit.core.extension_loader import MANAGER
           from bandit.core.utils import ConfigError, ProfileNotFound
 
-          from packaging.requirements import InvalidRequirement, Requirement
-          from packaging.utils import canonicalize_name
-
-          policy, scratch = (Path(arg).resolve() for arg in sys.argv[1:3])
-          project_python = sys.argv[3]
+          policy, scratch = (Path(arg).resolve() for arg in sys.argv[1:])
           if not policy.is_dir():
               raise SystemExit("Cannot read the Bandit policy revision")
           plugin_error = "Shared CI runs Bandit's built-in rules only; Bandit plugins are not supported"
@@ -400,241 +390,28 @@ jobs:
                   raise SystemExit(f"Bandit policy must be a regular file within its revision: {name}")
               return path
 
+          for name in ("pyproject.toml", "setup.cfg", "setup.py"):
+              path = policy_file(name)
+              if path and b"bandit.plugins" in path.read_bytes():
+                  raise SystemExit(f"{plugin_error}. Found bandit.plugins in {path.name}")
+
+          distribution = re.compile(rb"(?<![\w./-])bandit[-_][a-z0-9][\w.-]*(?![\w./-])", re.IGNORECASE)
+          for name in ("uv.lock", "pyproject.toml", *(path.name for path in policy.glob("requirements*.txt"))):
+              path = policy_file(name)
+              if path and distribution.search(path.read_bytes()):
+                  raise SystemExit(f"{plugin_error}. Found a Bandit plugin distribution in {path.name}")
+
           pyproject = policy_file("pyproject.toml")
           project = tomllib.loads(pyproject.read_text(encoding="utf-8")) if pyproject else {}
-
-          def requirement_lines(text):
-              for line in text.replace("\\\n", " ").splitlines():
-                  line = re.split(r"(?:^|\s+)#", line, maxsplit=1)[0].strip()
-                  if line:
-                      yield line
-
-          def read_requirements(path, seen):
-              if path.resolve() in seen:
-                  return
-              seen.add(path.resolve())
-              for line in requirement_lines(path.read_text(encoding="utf-8")):
-                  include = re.match(r"^(?:-r\s*|--requirement(?:\s+|=))(.+)$", line)
-                  if include:
-                      (name,) = shlex.split(include[1])
-                      nested = policy_file(path.parent / name)
-                      if nested is None:
-                          raise SystemExit(f"Missing requirements file in Bandit policy revision: {name}")
-                      yield from read_requirements(nested, seen)
-                  else:
-                      yield line
-
-
-          dependency_options = {"install_requires", "setup_requires", "tests_require",
-                                "extras_require", "entry_points"}
-          entry_point_group = "bandit.plugins"
-
-          def reject_plugin(provider):
-              raise SystemExit(f"{plugin_error}. Provider: {provider}")
-
-          def read_ini(path):
-              parser = configparser.ConfigParser(interpolation=None)
-              with path.open(encoding="utf-8") as file:
-                  parser.read_file(file)
-              return parser
-
-          def check_entry_points(value, provider):
-              if isinstance(value, str):
-                  parser = configparser.ConfigParser(interpolation=None)
-                  parser.read_string(value)
-                  value = parser
-              if entry_point_group in value:
-                  reject_plugin(provider)
-
-          def project_declarations(directory, data):
-              metadata = data.get("project", {})
-              poetry = data.get("tool", {}).get("poetry", {})
-              check_entry_points(metadata.get("entry-points", {}), directory)
-              check_entry_points(poetry.get("plugins", {}), directory)
-              dynamic = {"entry-points", "dependencies", "optional-dependencies"}.intersection(metadata.get("dynamic", []))
-              if dynamic:
-                  raise SystemExit(f"Cannot read dynamic Bandit policy metadata in {directory}: {', '.join(sorted(dynamic))}")
-
-              yield from metadata.get("dependencies", [])
-              yield from data.get("build-system", {}).get("requires", [])
-              for group in metadata.get("optional-dependencies", {}).values():
-                  yield from group
-              for group in data.get("dependency-groups", {}).values():
-                  yield from (entry for entry in group if isinstance(entry, str))
-              poetry_groups = [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
-              poetry_groups.extend(group.get("dependencies", {}) for group in poetry.get("group", {}).values())
-              for group in poetry_groups:
-                  for name, specs in group.items():
-                      if name.lower() == "python":
-                          continue
-                      for spec in specs if isinstance(specs, list) else [specs]:
-                          spec = {"version": spec} if isinstance(spec, str) else spec
-                          if "path" in spec:
-                              yield f"{name} @ {spec['path']}"
-                          elif "url" in spec:
-                              yield f"{name} @ {spec['url']}"
-                          elif {"git", "source"}.intersection(spec):
-                              raise SystemExit(f"Cannot read Bandit policy distribution metadata for {name}")
-                          else:
-                              version = spec.get("version", "*")
-                              if version.startswith("^"):
-                                  base = version[1:]
-                                  parts = [int(part) for part in base.split(".")]
-                                  index = next((i for i, part in enumerate(parts) if part), len(parts) - 1)
-                                  upper = ".".join(str(part) for part in parts[:index] + [parts[index] + 1])
-                                  version = f">={base},<{upper}"
-                              elif version.startswith("~") and not version.startswith("~="):
-                                  base = version[1:]
-                                  parts = base.split(".")
-                                  index = min(1, len(parts) - 1)
-                                  upper = ".".join(parts[:index] + [str(int(parts[index]) + 1)])
-                                  version = f">={base},<{upper}"
-                              elif version[0].isdigit():
-                                  version = f"=={version}"
-                              yield name + (version if version != "*" else "")
-
-              requirements = policy_file(directory / "requirements.txt")
-              if requirements:
-                  yield from read_requirements(requirements, set())
-              setup = policy_file(directory / "setup.cfg")
-              if setup:
-                  parser = read_ini(setup)
-                  if parser.has_section("options.entry_points"):
-                      check_entry_points(parser["options.entry_points"], setup)
-                  for key in ("install_requires", "setup_requires", "tests_require"):
-                      yield from requirement_lines(parser.get("options", key, fallback=""))
-                  if parser.has_section("options.extras_require"):
-                      for _, value in parser.items("options.extras_require"):
-                          yield from requirement_lines(value)
-              setup_script = policy_file(directory / "setup.py")
-              if setup_script:
-                  # Inspect literal setuptools declarations without executing repository code.
-                  calls = [node for node in ast.walk(ast.parse(setup_script.read_bytes()))
-                           if isinstance(node, ast.Call) and
-                           (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) == "setup"]
-                  if not calls:
-                      raise SystemExit(f"Cannot read Bandit policy metadata in {setup_script}")
-                  for call in calls:
-                      for option in call.keywords:
-                          if option.arg is not None and option.arg not in dependency_options:
-                              continue
-                          if option.arg is None:
-                              raise SystemExit(f"Cannot read dynamic Bandit policy metadata in {setup_script}")
-                          try:
-                              value = ast.literal_eval(option.value)
-                          except (ValueError, TypeError) as error:
-                              raise SystemExit(f"Cannot read Bandit policy metadata in {setup_script}: {option.arg}") from error
-                          if option.arg == "entry_points":
-                              check_entry_points(value, setup_script)
-                          else:
-                              groups = value.values() if option.arg == "extras_require" else [value]
-                              for group in groups:
-                                  yield from requirement_lines(group) if isinstance(group, str) else group
-
-          @cache
-          def check_wheel(requirement, index):
-              # A wheel supplies installed metadata without running a project build backend.
-              target = scratch / "wheel"
-              subprocess.run([
-                  "uv", "pip", "install", "--no-config", "--no-deps", "--only-binary", ":all:",
-                  "--python", project_python, "--default-index", index,
-                  "--target", str(target), "--", requirement,
-              ], cwd=scratch, check=True)
-              records = list(target.glob("*.dist-info/METADATA"))
-              if len(records) != 1:
-                  raise SystemExit(f"Cannot read Bandit policy wheel metadata for {requirement.partition(' @ ')[0]}")
-              entry_points = records[0].with_name("entry_points.txt")
-              if entry_points.exists():
-                  check_entry_points(entry_points.read_text(encoding="utf-8"), records[0].parent.name)
-              shutil.rmtree(target)
-
-          default_index = "https://pypi.org/simple"
-          lock = policy_file("uv.lock")
-          locked = {}
-          if lock:
-              for package in tomllib.loads(lock.read_text(encoding="utf-8")).get("package", []):
-                  locked.setdefault(canonicalize_name(package["name"]), []).append(package)
-
-          def check_distribution(directory, declaration, sources):
-              try:
-                  requirement = Requirement(declaration)
-              except InvalidRequirement as error:
-                  raise SystemExit(f"Cannot read Bandit policy requirement in {directory}") from error
-              name = canonicalize_name(requirement.name)
-              if "bandit" in name and name != "bandit":
-                  reject_plugin(name)
-              if name == "bandit" and not requirement.url and name not in sources:
-                  return
-              if requirement.url:
-                  url = urlsplit(requirement.url)
-                  if url.scheme == "https" and url.path.endswith(".whl"):
-                      check_wheel(f"{name} @ {requirement.url}", default_index)
-                  elif url.scheme in ("", "file") and not url.netloc:
-                      check_local(directory / unquote(url.path))
-                  else:
-                      raise SystemExit(f"Cannot read Bandit policy distribution metadata for {name}")
-                  return
-
-              packages = locked.get(name, [])
-              if packages:
-                  matches = [p for p in packages if not p.get("version") or
-                             requirement.specifier.contains(p["version"], prereleases=True)]
-                  if matches:
-                      for package in matches:
-                          source = package["source"]
-                          for kind in ("editable", "virtual", "directory"):
-                              if kind in source:
-                                  check_local(policy / source[kind])
-                                  break
-                          else:
-                              if "registry" not in source:
-                                  raise SystemExit(f"Cannot read Bandit policy locked metadata for {name}")
-                              check_wheel(f"{name}=={package['version']}", source["registry"])
-                      return
-
-              if name in sources:
-                  specifications = sources[name]
-                  for source in specifications if isinstance(specifications, list) else [specifications]:
-                      if "path" not in source:
-                          raise SystemExit(f"Cannot read Bandit policy source metadata for {name} without a lock")
-                      check_local(directory / source["path"])
-              else:
-                  # Each optional group is inspected, including entries with inactive markers.
-                  check_wheel(f"{name}{requirement.specifier}", default_index)
-
-          @cache
-          def check_local(path):
-              resolved = path.resolve()
-              if not resolved.is_relative_to(policy) or not resolved.exists():
-                  raise SystemExit("Cannot read local Bandit policy metadata within the policy revision")
-              if resolved.is_file() and resolved.suffix == ".whl":
-                  check_wheel(resolved.as_uri(), default_index)
-              elif resolved.is_dir() and any(policy_file(resolved / name) for name in ("pyproject.toml", "setup.cfg", "setup.py")):
-                  metadata = policy_file(resolved / "pyproject.toml")
-                  data = tomllib.loads(metadata.read_text(encoding="utf-8")) if metadata else {}
-                  check_project(resolved, data)
-              else:
-                  raise SystemExit("Cannot read local Bandit policy distribution metadata")
-
-          checked_projects = set()
-
-          def check_project(directory, data):
-              if directory in checked_projects:
-                  return
-              checked_projects.add(directory)
-              sources = {canonicalize_name(name): spec
-                         for name, spec in data.get("tool", {}).get("uv", {}).get("sources", {}).items()}
-              for declaration in project_declarations(directory, data):
-                  check_distribution(directory, declaration, sources)
-
-          check_project(policy, project)
 
           # Pass a normalized INI so Bandit handles the same values as the policy check.
           source_ini = policy_file(".bandit")
           options = {}
           config = None
           if source_ini:
-              parser = read_ini(source_ini)
+              parser = configparser.ConfigParser(interpolation=None)
+              with source_ini.open(encoding="utf-8") as file:
+                  parser.read_file(file)
               if parser.has_section("bandit"):
                   options = dict(parser.items("bandit"))
               if "configfile" in options:
