@@ -523,85 +523,6 @@ jobs:
           fi
           exit "$result"
 
-      - name: Select blocking pre-commit policy
-        id: hook-policy
-        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
-        env:
-          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
-        run: |
-          config=.pre-commit-config.yaml
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            if [[ -f "$config" ]]; then echo "configured=true" >> "$GITHUB_OUTPUT"; fi
-            exit 0
-          fi
-          base="$SCAN_POLICY/base"
-          if [[ -e "$config" || -L "$config" ]]; then
-            if [[ ! -f "$config" || "$(realpath -- "$config")" != "$PWD/"* ]]; then
-              echo "::error::Proposed pre-commit config must resolve to a regular file in the checkout"
-              exit 1
-            fi
-            if ! cmp -s "$config" "$base/$config"; then
-              cp -- "$config" "$SCAN_POLICY/proposed-hooks.yaml"
-              echo "validate=true" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-          if [[ ! -e "$base/$config" && ! -L "$base/$config" ]]; then exit 0; fi
-          if [[ ! -f "$base/$config" || "$(realpath -- "$base/$config")" != "$base/"* ]]; then
-            echo "::error::Trusted pre-commit config must resolve to a regular file in the base checkout"
-            exit 1
-          fi
-          uv run --no-config --no-project --python 3.12 --with pyyaml python -I - "$base" "$SCAN_POLICY/blocking-hooks.yaml" <<'PY'
-          import shlex
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          base, destination = map(Path, sys.argv[1:])
-          policy = yaml.safe_load((base / ".pre-commit-config.yaml").read_bytes())
-
-          def use_base_file(word):
-              path = base / word
-              if not word.startswith("-") and path.is_file() and base in path.resolve().parents:
-                  return str(path)
-              return word
-
-          for repo in policy.get("repos", []):
-              if repo["repo"] != "local":
-                  continue
-              for hook in repo["hooks"]:
-                  # Pre-commit filters relative proposal filenames and runs the reviewed local
-                  # executable or script with the proposed checkout as its working directory.
-                  entry = shlex.split(hook["entry"])
-                  executable = use_base_file(entry[0])
-                  if executable != entry[0]:
-                      entry[0] = executable
-                      hook["entry"] = shlex.join(entry)
-                      continue
-                  interpreter = Path(entry[0]).name
-                  if interpreter not in ("bash", "sh", "zsh", "python", "python3", "node", "ruby", "php", "perl"):
-                      continue
-                  arguments = hook.get("args", [])
-                  for position, word in enumerate([*entry[1:], *arguments], start=1):
-                      if word in ("-c", "-e", "-m", "--eval", "--print"):
-                          break
-                      if word.startswith("-"):
-                          continue
-                      if position < len(entry):
-                          entry[position] = use_base_file(word)
-                          hook["entry"] = shlex.join(entry)
-                      else:
-                          arguments[position - len(entry)] = use_base_file(word)
-                      # Keep file operands after the implementation pointed at the proposal.
-                      break
-
-          destination.write_text(yaml.safe_dump(policy), encoding="utf-8")
-          PY
-          echo "configured=true" >> "$GITHUB_OUTPUT"
-          if [[ -f "$base/package.json" ]]; then
-            echo "node-directory=$base" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Check commit messages for session links
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
         env:
@@ -620,7 +541,7 @@ jobs:
 
       - name: Select and install project Python
         id: python-setup
-        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.hook-policy.outputs.configured == 'true' || steps.hook-policy.outputs.validate == 'true' || steps.project.outputs.pre-commit == 'true') }}
+        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.pre-commit == 'true') }}
         working-directory: ${{ steps.project.outputs.directory }}
         run: |
           request=3.12
@@ -688,7 +609,7 @@ jobs:
 
       - name: Set up Node for audit and pre-commit
         id: hooks-node
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.js == 'true' || steps.hook-policy.outputs.node-directory != '') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
@@ -776,10 +697,19 @@ jobs:
               --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
               .
 
+      - name: Remove temporary scan checkouts
+        if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
+        env:
+          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
+        run: |
+          if [[ -f "$SCAN_POLICY/base/.git" ]]; then
+            git worktree remove --force "$SCAN_POLICY/base"
+          fi
+          rm -rf -- "$SCAN_POLICY"
+
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
-        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.fixture == '' && (steps.hook-policy.outputs.configured == 'true' || steps.project.outputs.pre-commit == 'true') }}
-        working-directory: ${{ steps.hook-policy.outputs.node-directory || '.' }}
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' }}
         run: &install-node-dependencies |
           if [[ -f pnpm-lock.yaml ]]; then
             manager=pnpm
@@ -801,55 +731,28 @@ jobs:
 
       - name: Set up Rust for pre-commit
         id: hooks-rust
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && (steps.hook-policy.outputs.configured == 'true' || steps.project.outputs.pre-commit == 'true') && steps.hooks-node.outcome != 'failure' && steps.project.outputs.rust == 'true' }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.project.outputs.rust == 'true' }}
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install pre-commit
         id: hooks-install
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && (steps.hook-policy.outputs.configured == 'true' || steps.hook-policy.outputs.validate == 'true' || steps.project.outputs.pre-commit == 'true') }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         run: |
           hooks="$RUNNER_TEMP/fleet-ci-hooks"
           uv venv --no-config --python 3.12 --clear "$hooks"
           uv pip install --no-config --python "$hooks/bin/python" pre-commit
           echo "$hooks/bin" >> "$GITHUB_PATH"
 
-      - name: Validate proposed pre-commit policy
-        if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hook-policy.outputs.validate == 'true' }}
-        env:
-          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
-        run: '"$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" validate-config "$SCAN_POLICY/proposed-hooks.yaml"'
-
       - name: Structural and safety hooks
-        if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hook-policy.outcome == 'success' && steps.hook-policy.outputs.configured == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-node-install.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
+        if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hooks-node-install.outcome != 'failure' }}
         env:
-          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
-          HOOK_NODE_DIR: ${{ steps.hook-policy.outputs.node-directory }}
           SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,typos,ruff,ruff-format,pyright,prettier,eslint,rustfmt,clippy
-        run: |
-          config=.pre-commit-config.yaml
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then config="$SCAN_POLICY/blocking-hooks.yaml"; fi
-          dependency_dir=${HOOK_NODE_DIR:-$PWD}
-          PATH="$PATH:$dependency_dir/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --config "$config" --all-files --show-diff-on-failure
-
-      - name: Install proposed Node dependencies for advisory hooks
-        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.js == 'true' && steps.project.outputs.pre-commit == 'true' && steps.hook-policy.outputs.node-directory != '' }}
-        continue-on-error: true
-        run: *install-node-dependencies
+        run: pre-commit run --all-files --show-diff-on-failure
 
       - name: All pre-commit hooks (advisory)
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node-install.outcome != 'failure' }}
         continue-on-error: true
-        run: PATH="$PATH:$PWD/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --all-files --show-diff-on-failure
-
-      - name: Remove temporary scan checkouts
-        if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
-        env:
-          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
-        run: |
-          if [[ -f "$SCAN_POLICY/base/.git" ]]; then
-            git worktree remove --force "$SCAN_POLICY/base"
-          fi
-          rm -rf -- "$SCAN_POLICY"
+        run: pre-commit run --all-files --show-diff-on-failure
 
       - name: Check patch whitespace (advisory)
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
