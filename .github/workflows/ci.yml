@@ -124,8 +124,24 @@ jobs:
             fi
           fi
 
+      - name: Check out trusted scan policy for pull requests
+        id: scan-policy
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+            echo "::error::Cannot read the pull request base revision for scan policy"
+            exit 1
+          fi
+          policy=$(mktemp -d "$RUNNER_TEMP/fleet-ci-policy.XXXXXX")
+          echo "directory=$policy" >> "$GITHUB_OUTPUT"
+          git -c core.hooksPath=/dev/null worktree add --detach "$policy/base" "$BASE_SHA"
+
       - name: Scan Git history with gitleaks
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        env:
+          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
           version=8.21.2
           # SHA-256 values from the matching gitleaks release checksums file.
@@ -149,7 +165,17 @@ jobs:
             exit 1
           fi
           tar -xzf "$download/$archive" -C "$download" gitleaks
-          "$download/gitleaks" git --no-banner --redact --exit-code 1 .
+          args=(--no-banner --redact --exit-code 1)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Discover gitleaks config and fingerprints in the base checkout, but read the proposed Git history.
+            export GIT_DIR
+            GIT_DIR=$(git rev-parse --absolute-git-dir)
+            cd "$SCAN_POLICY/base"
+            export GIT_WORK_TREE="$PWD"
+            unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+            args+=(--ignore-gitleaks-allow)
+          fi
+          "$download/gitleaks" git "${args[@]}" .
 
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
@@ -242,17 +268,52 @@ jobs:
           enable-cache: false
 
       - name: Semgrep baseline and repository rules
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        env:
+          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
           rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
+          policy_root=$PWD
+          flags=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            policy_root="$SCAN_POLICY/base"
+            source="$SCAN_POLICY/source"
+            mkdir "$source"
+            git checkout-index --all --prefix="$source/"
+            # Use tracked source without Git's untracked-file exclusions or proposed Semgrep policy.
+            find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
+            find "$policy_root" -type f -name .semgrepignore -print0 > "$SCAN_POLICY/semgrep-ignores"
+            while IFS= read -r -d '' ignore; do
+              target="$source/${ignore#"$policy_root"/}"
+              if [[ -d "${target%/*}" ]]; then
+                if [[ -d "$target" ]]; then
+                  echo "::error::The proposed source replaces a base .semgrepignore with a directory"
+                  exit 1
+                fi
+                cp -- "$ignore" "$target"
+              fi
+            done < "$SCAN_POLICY/semgrep-ignores"
+            flags+=(--no-git-ignore --disable-nosem)
+            cd "$source"
+          fi
           for directory in .semgrep semgrep-rules .semgrep-rules; do
-            if [[ -d "$directory" ]]; then rules+=(--config "$directory"); fi
+            if [[ -d "$policy_root/$directory" ]]; then rules+=(--config "$policy_root/$directory"); fi
           done
           # The security scanner has its own runtime and scans all project types.
-          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" \
+          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" "${flags[@]}" \
             --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
             --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
             --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
+
+      - name: Remove temporary scan checkouts
+        if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
+        env:
+          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
+        run: |
+          if [[ -f "$SCAN_POLICY/base/.git" ]]; then
+            git worktree remove --force "$SCAN_POLICY/base"
+          fi
+          rm -rf -- "$SCAN_POLICY"
 
       - name: Check commit messages for session links
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
