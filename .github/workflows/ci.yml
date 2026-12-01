@@ -300,39 +300,52 @@ jobs:
             git checkout-index --all --prefix="$source/"
             # Use tracked source without Git's untracked-file exclusions or proposed Semgrep policy.
             find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
-            python3 -I - "$policy_root" "$source" <<'PY'
+            include_dir=$(mktemp -d "$SCAN_POLICY/semgrep-includes.XXXXXX")
+            ignore_name=.${include_dir##*/}
+            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" <<'PY'
+          import os
+          import re
           import sys
           from pathlib import Path
 
-          base, source = (Path(directory).resolve() for directory in sys.argv[1:])
+          base, source, fragments = (Path(directory).resolve() for directory in sys.argv[1:4])
+          ignore_name = sys.argv[4]
+          # Match Parse_gitignore.ml in the pinned release, including compact :includePATH.
+          include = re.compile(rb"[ \t]*:include[ \t]*([^ \t]*)[ \t]*")
+          line_end = re.compile(rb"( *\r?\n)")
 
-          def policy_file(path):
-              resolved = path.resolve(strict=True)
-              if base not in resolved.parents or not resolved.is_file():
-                  sys.exit("Semgrep policy must resolve to a regular file in the base checkout")
-              return resolved
+          def read_policy(path):
+              resolved = Path(os.fsdecode(os.path.realpath(path)))
+              if base in resolved.parents and os.path.isfile(path):
+                  return resolved.read_bytes()
+              return None
 
+          fragment_count = 0
           for ignore in base.rglob(".semgrepignore"):
-              if ignore.is_dir() and not ignore.is_symlink():
+              parent = source / ignore.parent.relative_to(base)
+              if not parent.is_dir():
                   continue
-              target = source / ignore.relative_to(base)
-              if not target.parent.is_dir():
+              policy = read_policy(ignore)
+              if policy is None:
                   continue
-              if target.is_dir():
-                  sys.exit("The proposed source replaces a base .semgrepignore with a directory")
-              lines = policy_file(ignore).read_text(encoding="utf-8").splitlines(keepends=True)
-              for index, line in enumerate(lines):
-                  directive = line.strip().split(maxsplit=1)
-                  if directive and directive[0] == ":include":
-                      if len(directive) != 2:
-                          sys.exit("Semgrep policy :include requires a file")
-                      # Keep the pattern scope of the copied ignore file and resolve the
-                      # include from the trusted checkout.
-                      included = policy_file(ignore.parent / directive[1])
-                      lines[index] = f":include {included}\n"
-              target.write_text("".join(lines), encoding="utf-8")
+              parts = line_end.split(policy)
+              for index in range(0, len(parts), 2):
+                  match = include.fullmatch(parts[index])
+                  if not match or not match[1] or b"\0" in match[1]:
+                      continue
+                  content = read_policy(os.path.join(os.fsencode(ignore.parent), match[1]))
+                  if content is None:
+                      parts[index] = b""
+                      continue
+                  fragment = fragments / str(fragment_count)
+                  fragment_count += 1
+                  fragment.write_bytes(content)
+                  # Includes are only expanded once. Keep included bytes and the original scope.
+                  parts[index] = b":include " + os.fsencode(os.path.relpath(fragment, parent))
+              with (parent / ignore_name).open("xb") as target:
+                  target.write(b"".join(parts))
           PY
-            flags+=(--no-git-ignore --disable-nosem)
+            flags+=(--no-git-ignore --disable-nosem --x-semgrepignore-filename "$ignore_name")
             cd "$source"
           fi
           for directory in .semgrep semgrep-rules .semgrep-rules; do
