@@ -1069,13 +1069,55 @@ jobs:
         working-directory: ${{ steps.project.outputs.rust-dir }}
         run: |
           log=$(mktemp)
+          artifacts=$(mktemp)
+          trap 'rm -f -- "$log" "$artifacts"' EXIT
           cargo test --all-features | tee "$log"
-          if { [[ -n "$(git ls-files -- ':(glob)**/tests/**/*.rs')" ]] ||
-               git grep -qE '^[[:space:]]*#\[(test|tokio::test|async_std::test)(\]|[(])' -- '*.rs'; } &&
-             ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then
-            echo "::error::Cargo test ran zero tests"
-            exit 1
-          fi
+          if grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then exit 0; fi
+          cargo test --all-features --no-run --message-format=json > "$artifacts"
+          uv run --no-config --no-project --python 3.12 python -I - "$artifacts" <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          def has_custom_harness(manifest, kind, name):
+              entries = manifest.get(kind, [])
+              if kind in ("lib", "proc-macro"):
+                  return manifest.get("lib", {}).get("harness", True) is False
+              return any(entry.get("name") == name and entry.get("harness", True) is False
+                         for entry in entries)
+
+          test_attribute = re.compile(rb"(?m)^\s*#\[(?:test|tokio::test|async_std::test)[\](]")
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"]).split(b"\0")
+          sources = [Path(path.decode(errors="surrogateescape")).resolve() for path in tracked if path]
+          standard_targets, custom_sources = [], set()
+          with open(sys.argv[1], encoding="utf-8") as artifacts:
+              for line in artifacts:
+                  artifact = json.loads(line)
+                  if (artifact["reason"] != "compiler-artifact" or not artifact["executable"]
+                          or not artifact["profile"]["test"]):
+                      continue
+                  with open(artifact["manifest_path"], "rb") as file:
+                      manifest = tomllib.load(file)
+                  target = artifact["target"]
+                  kind = target["kind"][0]
+                  source = Path(target["src_path"])
+                  if has_custom_harness(manifest, kind, target["name"]):
+                      custom_sources.add(source)
+                  else:
+                      standard_targets.append((kind, source))
+
+          for kind, target in standard_targets:
+              if kind == "test" or any(
+                  (source == target or target.parent in source.parents)
+                  and source not in custom_sources and source.is_file()
+                  and test_attribute.search(source.read_bytes())
+                  for source in sources
+              ):
+                  sys.exit("::error::Cargo's libtest targets ran zero tests")
+          PY
 
       - name: Run Clippy
         if: ${{ !cancelled() && steps.rust-test.outcome == 'success' }}
