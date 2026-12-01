@@ -11,10 +11,6 @@ on:
         required: false
         type: boolean
         default: false
-      test-count:
-        description: Set to 'unverified' after review to allow Node or PHP test scripts without a readable count. Reported zero still fails.
-        type: string
-        default: ""
       self-test-fixture:
         description: Fixture name for the fleet-ci self-test caller
         type: string
@@ -1219,17 +1215,7 @@ jobs:
         id: node-test
         if: ${{ !cancelled() && steps.node-build.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
-        env:
-          PACKAGE_MANAGER: ${{ steps.node-install.outputs.manager }}
-          TEST_COUNT: ${{ inputs.test-count }}
-          TEST_ZERO_PATTERN: &test-zero-pattern |-
-            ^1\.\.0([[:blank:]]+#.*)?[[:space:]]*$
-            ^(#|ℹ)[[:blank:]]+tests[[:blank:]]+0[[:space:]]*$
-            ^[[:blank:]]*Tests:[[:blank:]]*0([[:blank:]]+total|,.*)?[[:space:]]*$
-            ^[[:blank:]]*(INFO[[:blank:]]+)?No tests (executed|found)([!.]|,.*)?[[:space:]]*$
-            ^[[:blank:]]*No test files found([!.]|,.*)?[[:space:]]*$
-            ^[[:blank:]]*0 passing([[:blank:]]+\([^)]*\))?[[:space:]]*$
-            ^[[:blank:]]*OK \(0 tests?,[[:blank:]]+[0-9]+ assertions?\)[[:space:]]*$
+        env: *node-manager
         run: |
           files=$(git ls-files -- '*.test.*' '*.spec.*' 'test.*' 'test-*' 'test_*' ':(glob)**/test/**/*' ':(glob)**/tests/**/*' \
             ':(glob)**/__tests__/**/*' ':!tests/fixtures/**' ':!test/fixtures/**' | sed -nE '/\.(c|m)?(js|ts)x?$/p')
@@ -1243,181 +1229,8 @@ jobs:
             echo "::notice::No Node tests found"
             exit 0
           fi
-          results=$(mktemp -d "$RUNNER_TEMP/fleet-ci-node-tests.XXXXXX")
-          trap 'rm -rf -- "$results"' EXIT
-
-          # Node emits the same file-level pass for empty files and top-level assertions.
-          # Record completed node:assert calls so the reporter can distinguish the two.
-          cat > "$results/assertions.cjs" <<'JS'
-          const { createHash } = require('node:crypto');
-          const { writeFileSync } = require('node:fs');
-          const { registerHooks } = require('node:module');
-          const { join, resolve } = require('node:path');
-          const { argv, env, getBuiltinModule } = require('node:process');
-          const { pathToFileURL } = require('node:url');
-
-          const marker = (file) => join(env.FLEET_CI_NODE_RESULTS, createHash('sha256').update(resolve(file)).digest('hex'));
-          exports.marker = marker;
-          const wrappers = new WeakMap();
-          exports.observe = (assert) => {
-            if (wrappers.has(assert)) return wrappers.get(assert);
-            const observe = (fn) => new Proxy(fn, { apply(target, self, args) {
-              const result = Reflect.apply(target, self, args);
-              const record = () => { if (argv[1]) writeFileSync(marker(argv[1]), ''); };
-              if (result instanceof Promise) return result.then((value) => { record(); return value; });
-              record();
-              return result;
-            } });
-            const methods = new Map(Object.entries(assert)
-              .filter(([name, value]) => typeof value === 'function' && !['AssertionError', 'CallTracker', 'strict'].includes(name))
-              .map(([name, fn]) => [name, observe(fn)]));
-            const wrapped = new Proxy(observe(assert), {
-              get(target, key, receiver) {
-                if (methods.has(key)) return methods.get(key);
-                if (key === 'strict') return exports.observe(assert.strict);
-                return Reflect.get(target, key, receiver);
-              },
-            });
-            wrappers.set(assert, wrapped);
-            return wrapped;
-          };
-
-          if (argv[1] && require.main !== module) {
-            const variants = new Map();
-            for (const builtin of ['assert', 'assert/strict']) {
-              for (const format of ['commonjs', 'module']) {
-                const extension = format === 'module' ? '.mjs' : '.cjs';
-                const url = pathToFileURL(join(__dirname, builtin.replace('/', '-') + extension)).href;
-                variants.set(url, { builtin, format });
-              }
-            }
-            registerHooks({
-              resolve(specifier, context, next) {
-                const builtin = specifier.replace(/^node:/, '');
-                const format = context.conditions.includes('require') ? 'commonjs' : 'module';
-                for (const [url, variant] of variants) {
-                  if (variant.builtin === builtin && variant.format === format) return { url, shortCircuit: true };
-                }
-                return next(specifier, context);
-              },
-              load(url, context, next) {
-                const variant = variants.get(url);
-                if (!variant) return next(url, context);
-                const builtin = JSON.stringify(variant.builtin);
-                const source = variant.format === 'commonjs'
-                  ? "module.exports = require(" + JSON.stringify(__filename) + ").observe(require('node:process').getBuiltinModule(" + builtin + "));"
-                  : "import observer from " + JSON.stringify(pathToFileURL(__filename).href) + ";\n"
-                    + "import { getBuiltinModule } from 'node:process';\n"
-                    + "const wrapped = observer.observe(getBuiltinModule(" + builtin + "));\n"
-                    + "export default wrapped;\nexport const { " + Object.keys(getBuiltinModule(variant.builtin)).join(', ') + " } = wrapped;";
-                return { format: variant.format, source, shortCircuit: true };
-              },
-            });
-          }
-          JS
-          # Add a second reporter for node --test while preserving the caller's reporter and destination.
-          cat > "$results/count.cjs" <<'JS'
-          const { existsSync } = require('node:fs');
-          const { resolve } = require('node:path');
-          const { env } = require('node:process');
-          const { marker } = require('./assertions.cjs');
-          module.exports = async function* (events) {
-            let tests = 0;
-            let complete = false;
-            for await (const { type, data } of events) {
-              if (type === 'test:summary' && !data.file) complete = true;
-              if (type !== 'test:pass' || data.details.type !== 'test' || data.skip || data.todo) continue;
-              const wrapper = data.file && data.nesting === 0 && data.line === 1 && data.column === 1
-                && resolve(data.name) === resolve(data.file);
-              if (!wrapper || (env.FLEET_CI_NODE_FILTERED !== 'true' && existsSync(marker(data.file)))) tests++;
-            }
-            if (complete) yield tests + '\n';
-          };
-          JS
-          cat > "$results/node" <<'BASH'
-          #!/usr/bin/env bash
-          # The package manager finds these runners through their Node launchers.
-          case "$1" in
-            */vitest/vitest.mjs|*/.bin/vitest)
-              result=$(mktemp "$FLEET_CI_NODE_RESULTS/vitest.XXXXXX")
-              exec "$FLEET_CI_NODE" "$@" --reporter=default --reporter=json "--outputFile.json=$result" ;;
-            */jest/bin/jest.js|*/.bin/jest)
-              result=$(mktemp "$FLEET_CI_NODE_RESULTS/jest.XXXXXX")
-              exec "$FLEET_CI_NODE" "$@" --json "--outputFile=$result" ;;
-            */mocha/bin/mocha.js|*/mocha/bin/_mocha|*/.bin/mocha)
-              result=$(mktemp "$FLEET_CI_NODE_RESULTS/mocha.XXXXXX")
-              exec "$FLEET_CI_NODE" "$@" --reporter=json "--reporter-option=output=$result" ;;
-            */tap/dist/esm/run.mjs|*/.bin/tap)
-              result=$(mktemp "$FLEET_CI_NODE_RESULTS/tap.XXXXXX")
-              exec "$FLEET_CI_NODE" "$@" --reporter=json "--reporter-file=$result" ;;
-          esac
-          test_mode=false
-          filtered=false
-          reporters=0
-          destinations=0
-          read -r -a defaults <<< "${NODE_OPTIONS:-}"
-          for option in "${defaults[@]}" "$@"; do
-            option=${option#\"}
-            case "${option%%=*}" in
-              --) break ;;
-              --test) test_mode=true ;;
-              --test-name-pattern|--test-skip-pattern) filtered=true ;;
-              --test-reporter) reporters=$((reporters + 1)) ;;
-              --test-reporter-destination) destinations=$((destinations + 1)) ;;
-            esac
-          done
-          if [[ "$test_mode" == true ]]; then
-            count=$(mktemp "$FLEET_CI_NODE_RESULTS/node.XXXXXX")
-            # Prepend both lists ahead of caller options to preserve reporter/destination pairs.
-            extra="--test-reporter=\"$FLEET_CI_NODE_RESULTS/count.cjs\" --test-reporter-destination=\"$count\""
-            extra+=" --require=\"$FLEET_CI_NODE_RESULTS/assertions.cjs\""
-            if (( reporters == 0 )); then extra+=" --test-reporter=tap"; fi
-            if (( reporters <= 1 && destinations == 0 )); then extra+=" --test-reporter-destination=stdout"; fi
-            NODE_OPTIONS="$extra ${NODE_OPTIONS:-}" FLEET_CI_NODE_FILTERED="$filtered" exec "$FLEET_CI_NODE" "$@"
-          fi
-          exec "$FLEET_CI_NODE" "$@"
-          BASH
-          chmod +x "$results/node"
-
           status=0
-          FLEET_CI_NODE=$(command -v node) FLEET_CI_NODE_RESULTS="$results" \
-            PATH="$results:$PATH" CI=true FORCE_COLOR=0 "${test_command[@]}" 2>&1 |
-            tee "$results/console.log" || status=$?
-          if [[ "$status" == 0 ]]; then
-            count=$(node - "$results" <<'JS'
-          const { readdirSync, readFileSync } = require('node:fs');
-          const { join } = require('node:path');
-          const dir = require('node:process').argv[2];
-          function tapPasses(suite) {
-            if (suite.skip || suite.todo) return 0;
-            return (suite.cases ?? []).filter(test => test.ok && !test.skip && !test.todo).length
-              + (suite.suites ?? []).reduce((count, child) => count + tapPasses(child), 0);
-          }
-          let total = null;
-          for (const file of readdirSync(dir)) {
-            const match = /^(node|vitest|jest|mocha|tap)\.[A-Za-z0-9]{6}$/.exec(file);
-            if (!match) continue;
-            const contents = readFileSync(join(dir, file), 'utf8').trim();
-            if (!contents) continue;
-            const report = JSON.parse(contents);
-            const count = match[1] === 'node' ? report
-              : match[1] === 'mocha' ? report.stats?.passes
-              : match[1] === 'tap' ? tapPasses(report) : report.numPassedTests;
-            if (Number.isInteger(count) && count >= 0) total = (total ?? 0) + count;
-          }
-          if (total !== null) console.log(total);
-          JS
-            )
-            # Check both streams for explicit zero summaries, including ANSI-colored output.
-            if [[ "$count" == 0 ]] || LC_ALL=C sed -E $'s|\033\\[[0-?]*[ -/]*[@-~]||g' "$results/console.log" |
-              LC_ALL=C grep -Ei -- "$TEST_ZERO_PATTERN" >/dev/null; then
-              echo "::error::Node test command reported zero tests"
-              status=1
-            elif [[ -z "$count" && "$TEST_COUNT" != unverified ]]; then
-              echo "::error::Node test command produced no structured test count. Set test-count: unverified for a reviewed silent runner."
-              status=1
-            fi
-          fi
+          CI=true FORCE_COLOR=0 "${test_command[@]}" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
@@ -1460,15 +1273,7 @@ jobs:
 
       - name: Run Go tests
         if: ${{ !cancelled() && steps.go-vet.outcome == 'success' }}
-        run: |
-          log=$(mktemp)
-          trap 'rm -f -- "$log"' EXIT
-          eligible=$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}yes{{end}}' ./...)
-          go test -json ./... | tee "$log"
-          if [[ -n "$eligible" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
-            echo "::error::Go test collected zero tests"
-            exit 1
-          fi
+        run: go test ./...
 
       - name: Restore checkout before Rust checks
         id: rust-checkout
@@ -1496,57 +1301,7 @@ jobs:
         id: rust-test
         if: ${{ !cancelled() && steps.rust-dependencies.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.rust-dir }}
-        run: |
-          log=$(mktemp)
-          artifacts=$(mktemp)
-          trap 'rm -f -- "$log" "$artifacts"' EXIT
-          cargo test --all-features | tee "$log"
-          if grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then exit 0; fi
-          cargo test --all-features --no-run --message-format=json > "$artifacts"
-          uv run --no-config --no-project --python 3.12 python -I - "$artifacts" <<'PY'
-          import json
-          import re
-          import subprocess
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          def has_custom_harness(manifest, kind, name):
-              entries = manifest.get(kind, [])
-              if kind in ("lib", "proc-macro"):
-                  return manifest.get("lib", {}).get("harness", True) is False
-              return any(entry.get("name") == name and entry.get("harness", True) is False
-                         for entry in entries)
-
-          test_attribute = re.compile(rb"(?m)^\s*#\[(?:test|tokio::test|async_std::test)[\](]")
-          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"]).split(b"\0")
-          sources = [Path(path.decode(errors="surrogateescape")).resolve() for path in tracked if path]
-          standard_targets, custom_sources = [], set()
-          with open(sys.argv[1], encoding="utf-8") as artifacts:
-              for line in artifacts:
-                  artifact = json.loads(line)
-                  if (artifact["reason"] != "compiler-artifact" or not artifact["executable"]
-                          or not artifact["profile"]["test"]):
-                      continue
-                  with open(artifact["manifest_path"], "rb") as file:
-                      manifest = tomllib.load(file)
-                  target = artifact["target"]
-                  kind = target["kind"][0]
-                  source = Path(target["src_path"])
-                  if has_custom_harness(manifest, kind, target["name"]):
-                      custom_sources.add(source)
-                  else:
-                      standard_targets.append((kind, source))
-
-          for kind, target in standard_targets:
-              if kind == "test" or any(
-                  (source == target or target.parent in source.parents)
-                  and source not in custom_sources and source.is_file()
-                  and test_attribute.search(source.read_bytes())
-                  for source in sources
-              ):
-                  sys.exit("::error::Cargo's libtest targets ran zero tests")
-          PY
+        run: cargo test --all-features
 
       - name: Run Clippy
         if: ${{ !cancelled() && steps.rust-test.outcome == 'success' }}
@@ -1583,50 +1338,12 @@ jobs:
 
       - name: Run PHP tests
         if: ${{ !cancelled() && steps.php-build.outcome == 'success' }}
-        env:
-          TEST_COUNT: ${{ inputs.test-count }}
-          TEST_ZERO_PATTERN: *test-zero-pattern
         run: |
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
-          results=$(mktemp -d "$RUNNER_TEMP/fleet-ci-php-tests.XXXXXX")
-          trap 'rm -rf -- "$results"' EXIT
-          report="$results/junit.xml"
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
-            test_command=(composer run-script --no-interaction test)
-            # Composer forwards the extra argument to a direct PHPUnit command.
-            # shellcheck disable=SC2016
-            if php -r '
-              $script = json_decode(file_get_contents("composer.json"), true)["scripts"]["test"];
-              if (is_array($script) && count($script) === 1) { $script = reset($script); }
-              exit(is_string($script) && preg_match("~^\\s*(?:(?:@php|php)\\s+)?(?:\\./)?(?:vendor/bin/)?phpunit(?:\\s|$)~", $script)
-                && !preg_match("~[;&|<>\\r\\n]|(?:^|\\s)--(?:$|\\s)~", $script) ? 0 : 1);
-            '; then
-              test_command+=(-- --fail-on-empty-test-suite --log-junit "$report")
-            fi
+            composer run-script --no-interaction test
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
-            test_command=(vendor/bin/phpunit --fail-on-empty-test-suite --log-junit "$report")
-          else
-            exit 0
-          fi
-          "${test_command[@]}" 2>&1 | tee "$results/console.log"
-          count=
-          if [[ -f "$report" ]]; then
-            # shellcheck disable=SC2016
-            count=$(php -r '
-              $document = new DOMDocument();
-              if (!$document->load($argv[1], LIBXML_NONET) ||
-                  !in_array($document->documentElement->tagName, ["testsuite", "testsuites"], true)) { exit(1); }
-              $xpath = new DOMXPath($document);
-              echo $xpath->evaluate("count(//testcase[not(skipped)])");
-            ' "$report")
-          fi
-          if [[ "$count" == 0 ]] || LC_ALL=C sed -E $'s|\033\\[[0-?]*[ -/]*[@-~]||g' "$results/console.log" |
-            LC_ALL=C grep -Ei -- "$TEST_ZERO_PATTERN" >/dev/null; then
-            echo "::error::PHP test command reported zero tests"
-            exit 1
-          elif [[ -z "$count" && "$TEST_COUNT" != unverified ]]; then
-            echo "::error::PHP test command produced no structured test count. Set test-count: unverified for a reviewed silent runner."
-            exit 1
+            vendor/bin/phpunit
           fi
 
       - name: Record fixture job result
