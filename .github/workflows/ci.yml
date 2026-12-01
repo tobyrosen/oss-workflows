@@ -598,6 +598,9 @@ jobs:
           destination.write_text(yaml.safe_dump(policy), encoding="utf-8")
           PY
           echo "configured=true" >> "$GITHUB_OUTPUT"
+          if [[ -f "$base/package.json" ]]; then
+            echo "node-directory=$base" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check commit messages for session links
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
@@ -685,7 +688,7 @@ jobs:
 
       - name: Set up Node for audit and pre-commit
         id: hooks-node
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.js == 'true' || steps.hook-policy.outputs.node-directory != '') }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
@@ -693,7 +696,7 @@ jobs:
 
       - name: Audit Node dependencies
         id: node-audit
-        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.js == 'true' }}
         env:
           PROJECT_DIR: ${{ steps.project.outputs.directory }}
           OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
@@ -776,6 +779,7 @@ jobs:
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
         if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.fixture == '' && (steps.hook-policy.outputs.configured == 'true' || steps.project.outputs.pre-commit == 'true') }}
+        working-directory: ${{ steps.hook-policy.outputs.node-directory || '.' }}
         run: &install-node-dependencies |
           if [[ -f pnpm-lock.yaml ]]; then
             manager=pnpm
@@ -819,11 +823,18 @@ jobs:
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hook-policy.outcome == 'success' && steps.hook-policy.outputs.configured == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-node-install.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
+          HOOK_NODE_DIR: ${{ steps.hook-policy.outputs.node-directory }}
           SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,typos,ruff,ruff-format,pyright,prettier,eslint,rustfmt,clippy
         run: |
           config=.pre-commit-config.yaml
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then config="$SCAN_POLICY/blocking-hooks.yaml"; fi
-          PATH="$PATH:$PWD/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --config "$config" --all-files --show-diff-on-failure
+          dependency_dir=${HOOK_NODE_DIR:-$PWD}
+          PATH="$PATH:$dependency_dir/node_modules/.bin" "$RUNNER_TEMP/fleet-ci-hooks/bin/pre-commit" run --config "$config" --all-files --show-diff-on-failure
+
+      - name: Install proposed Node dependencies for advisory hooks
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.js == 'true' && steps.project.outputs.pre-commit == 'true' && steps.hook-policy.outputs.node-directory != '' }}
+        continue-on-error: true
+        run: *install-node-dependencies
 
       - name: All pre-commit hooks (advisory)
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node-install.outcome != 'failure' }}
