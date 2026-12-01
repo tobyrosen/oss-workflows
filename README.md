@@ -11,15 +11,16 @@ Reusable GitHub Actions workflows (CI + release) shared by my public projects.
 
 MIT
 
-## v4.2 (one job)
+## v4.3 (one job)
 
-From v4.2 this host runs every check as one job named `ci`, so a caller has one required check, `ci / ci`. It is the
-same workflow as the fleet's private hosts, with every action pinned to a commit SHA. Call it with a SHA pin:
+The reusable workflow runs every check in one job named `ci`, giving callers one required check, `ci / ci`.
+Every action is pinned to a full commit SHA. Call the workflow with its commit SHA:
 
 ```yaml
 jobs:
   ci:
-    uses: tobyrosen/oss-workflows/.github/workflows/ci.yml@<v4.2 commit sha> # v4.2
+    uses: tobyrosen/oss-workflows/.github/workflows/ci.yml@<v4.3 commit sha> # v4.3
 ```
 
-Public callers run on GitHub-hosted runners. Pull requests from forks always run on `ubuntu-latest`.
+The public workflow always uses the GitHub-hosted `ubuntu-latest` runner.
+v4.3 removes the `runner` input and the `CI_RUNNER` override.

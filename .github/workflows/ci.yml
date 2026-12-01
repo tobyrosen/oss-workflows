@@ -6,10 +6,6 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      runner:
-        description: Linux runner label (fork pull requests use ubuntu-latest)
-        type: string
-        default: ""
       self-test-fixture:
         description: Fixture name for the fleet-ci self-test caller
         type: string
@@ -37,7 +33,7 @@ defaults:
 
 jobs:
   ci:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     concurrency:
       group: "ci-${{ github.repository }}-${{ github.ref }}${{ inputs.self-test-fixture != '' && format('-self-test-{0}', github.run_id) || '' }}"
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
