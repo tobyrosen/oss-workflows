@@ -108,9 +108,7 @@ jobs:
             ':(glob)**/requirements*.txt' ':(glob)**/Gemfile.lock' ':(glob)**/mix.lock' ':(glob)**/pubspec.lock' \
             ':(glob)**/gradle.lockfile' ':(glob)**/packages.lock.json' ':(glob)**/conan.lock' \
             ':(glob)**/Package.resolved' ':(glob)**/renv.lock' ':(glob)**/pom.xml' "${exclude_fixtures[@]}")
-          # OSV-Scanner reads go.mod even when the project has no go.sum.
-          go_modules=$(git ls-files -- ':(glob)**/go.mod' "${exclude_fixtures[@]}")
-          if [[ -n "$locks" || -n "$go_modules" ]]; then echo "dependencies=true" >> "$GITHUB_OUTPUT"; fi
+          # This list drives the lockfile notice only. OSV detects its own scan inputs.
           if [[ -z "$FIXTURE" && -z "$locks" ]]; then
             manifests=$(git ls-files -- ':(glob)**/package.json' ':(glob)**/pyproject.toml' \
               ':(glob)**/Cargo.toml' ':(glob)**/go.mod' ':(glob)**/composer.json' "${exclude_fixtures[@]}")
@@ -149,7 +147,7 @@ jobs:
 
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.dependencies == 'true' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -174,6 +172,8 @@ jobs:
         with:
           scan-args: |-
             --recursive
+            --allow-no-lockfiles
+            --no-ignore
             --config /github/workspace/${{ steps.osv-config.outputs.path }}
             ./
 
