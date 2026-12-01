@@ -1157,12 +1157,23 @@ jobs:
         run: |
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
-            log=$(mktemp)
-            composer run-script --no-interaction test | tee "$log"
-            if [[ -n "$files" ]] &&
-               ! grep -Eq 'Tests:[[:space:]]+[1-9][0-9]*|OK \([1-9][0-9]* tests?' "$log"; then
-              echo "::error::PHP test script reported no positive test count"
-              exit 1
+            # Composer forwards the extra argument to a direct PHPUnit command.
+            if php -r '
+              $script = json_decode(file_get_contents("composer.json"), true)["scripts"]["test"];
+              if (is_array($script) && count($script) === 1) { $script = reset($script); }
+              exit(is_string($script) && preg_match("~^\\s*(?:(?:@php|php)\\s+)?(?:\\./)?(?:vendor/bin/)?phpunit(?:\\s|$)~", $script)
+                && !preg_match("~[;&|<>\\r\\n]|(?:^|\\s)--(?:$|\\s)~", $script) ? 0 : 1);
+            '; then
+              composer run-script --no-interaction test -- --fail-on-empty-test-suite
+            else
+              log=$(mktemp)
+              trap 'rm -f -- "$log"' EXIT
+              composer run-script --no-interaction test | tee "$log"
+              if [[ -n "$files" ]] &&
+                 grep -Eq '^No tests executed!?[[:space:]]*$|^Tests:[[:space:]]+0([[:space:]]|,|$)' "$log"; then
+                echo "::error::PHP test script reported zero tests"
+                exit 1
+              fi
             fi
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
             vendor/bin/phpunit --fail-on-empty-test-suite
