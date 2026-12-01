@@ -1,381 +1,762 @@
-# Reusable CI workflow (single source of truth)
-# Lives at tobyrosen/oss-workflows/.github/workflows/ci.yml. Each repo calls it
-# via a ~6-line caller:
-#   jobs: { ci: { uses: tobyrosen/oss-workflows/.github/workflows/ci.yml@v1 } }
-#
-# This is the structural end of the copy-propagation churn: CI logic changes
-# here ONCE; callers pin @v1 so nothing moves in them until the tag is bumped.
-#
-# Runs:
-#   - secrets scan (gitleaks) — BLOCKING
-#   - pre-commit structural/safety — BLOCKING; style/format — ADVISORY
-#   - Python: pytest + coverage + bandit (if pyproject.toml/requirements.txt)
-#   - JS/TS: build + npm test (if package.json)
-#   - Rust: cargo test + clippy (if Cargo.toml)
-#   - dependency-scan (OSV) on PRs
-#   - security-scan on PRs: Socket + Semgrep (blocking)
-#
-# github.event_name inside a called workflow reflects the CALLER's event, so the
-# PR-only dependency-scan and security-scan gates still work.
-# Callers that want the Socket scan need `secrets: inherit` (or to pass
-# SOCKET_SECURITY_API_KEY); everything else still needs no secrets.
-
 name: CI
 
 on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
   workflow_call:
-    secrets:
-      SOCKET_SECURITY_API_KEY:
-        required: false
+    inputs:
+      runner:
+        description: Linux runner label (fork pull requests use ubuntu-latest)
+        type: string
+        default: ""
+      self-test-fixture:
+        description: Fixture name for the fleet-ci self-test caller
+        type: string
+        default: ""
+    outputs:
+      python-lint:
+        value: ${{ jobs.ci.outputs.python-lint }}
+      python-test:
+        value: ${{ jobs.ci.outputs.python-test }}
+      python-format:
+        value: ${{ jobs.ci.outputs.python-format }}
+      node-test:
+        value: ${{ jobs.ci.outputs.node-test }}
+      fixture-result:
+        value: ${{ jobs.ci.outputs.fixture-result }}
+      node-sequence:
+        value: ${{ jobs.ci.outputs.node-sequence }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  detect:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
+  ci:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     concurrency:
-      group: ci-detect-${{ github.repository }}-${{ github.ref }}
+      group: "ci-${{ github.repository }}-${{ github.ref }}${{ inputs.self-test-fixture != '' && format('-self-test-{0}', github.run_id) || '' }}"
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    # The self-test verifies the real job and step outcomes for expected failures.
+    continue-on-error: >-
+      ${{ inputs.self-test-fixture != '' &&
+          contains(fromJSON('["tobyrosen/oss-workflows"]'), github.repository) &&
+          startsWith(github.workflow_ref, format('{0}/.github/workflows/self-test.yml@', github.repository)) }}
     outputs:
-      python: ${{ steps.check.outputs.python }}
-      js: ${{ steps.check.outputs.js }}
-      rust: ${{ steps.check.outputs.rust }}
+      python-lint: ${{ steps.lint.outputs.status }}
+      python-test: ${{ steps.test.outputs.status }}
+      python-format: ${{ steps.format.outputs.status }}
+      node-test: ${{ steps.node-test.outputs.status }}
+      fixture-result: ${{ steps.fixture-result.outputs.result }}
+      node-sequence: ${{ steps.fixture-result.outputs.node-sequence }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - id: check
-        run: |
-          if [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-            echo "python=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "python=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f package.json ]; then
-            echo "js=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "js=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f Cargo.toml ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ inputs.self-test-fixture != '' && '1' || '0' }}
+          persist-credentials: false
 
-  # Secrets scan — BLOCKING. The one security gate that always reds main.
-  # Runs the gitleaks binary directly (no gitleaks-action license needed on
-  # private/org repos). Catches committed tokens, keys, and credentials.
-  secrets:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-secrets-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-      - name: gitleaks (secret scan)
-        run: |
-          VER=8.21.2
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_x64.tar.gz" | tar -xz gitleaks
-          ./gitleaks detect --source . --no-banner --redact --exit-code 1
-
-  # Lint / format / type hooks — ADVISORY, never blocks main.
-  # The same hooks auto-FIX locally on commit (prettier / ruff / markdownlint /
-  # eof-fixer); in CI they can't re-stage, so blocking here only red-X'd repos
-  # whose existing code predated the gate. Secrets block via the `secrets` job
-  # above; build via the language jobs; vulns via dependency-scan. This is the
-  # gate right-size — style is a local convenience, not a merge gate.
-  # (Toby, 2026-06-05: kill the fleet-wide CI churn.)
-  pre-commit:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-pre-commit-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    needs: detect
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # Python is the pre-commit runtime (pip install pre-commit below), so it is
-      # always needed regardless of the repo's language.
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
-      # Node is only needed for the JS/TS lint hooks (eslint); skip it on
-      # Python/Rust-only repos so they don't pull an unused toolchain.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: needs.detect.outputs.js == 'true'
-        with:
-          node-version: "22"
-      # Rust toolchain so the rustfmt/clippy advisory hooks resolve on Rust repos;
-      # without it they error in the advisory step (harmless but noisy log red).
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        if: needs.detect.outputs.rust == 'true'
-      # JS/TS repos: install node deps so the eslint pre-commit hook
-      # (`npx --no-install eslint`) can resolve a locally-installed eslint.
-      # Gated on detect so Python/Rust-only repos skip it. npm ci is used for a
-      # clean, lockfile-pinned install; falls back to npm install if out of sync.
-      - name: Install node deps (JS/TS lint hooks)
-        if: needs.detect.outputs.js == 'true'
-        run: npm ci || npm install
-      - run: pip install pre-commit
-      # Structural / safety hooks BLOCK — malformed YAML/JSON/TOML, committed
-      # merge-conflict markers, oversized files, and private keys must fail CI.
-      # Only style/format is demoted to advisory. Style hooks are SKIP-listed here
-      # (they run in the advisory step below); SKIP silently ignores any hook a
-      # given repo doesn't define.
-      - name: pre-commit — structural / safety (blocking)
+      - name: Detect project paths
+        id: project
         env:
-          SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,typos,ruff,ruff-format,pyright,prettier,eslint,rustfmt,clippy
-        run: pre-commit run --all-files --show-diff-on-failure
-      # Style / format — ADVISORY: findings are reported in the log but never red
-      # main. The same hooks auto-FIX locally on commit, which is where formatting
-      # belongs. This is the gate right-size — style is a local convenience.
-      - name: pre-commit — style / format (advisory)
-        run: pre-commit run --all-files --show-diff-on-failure
-        continue-on-error: true
-
-  python:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-python-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    needs: detect
-    if: needs.detect.outputs.python == 'true'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-      - name: Set up Python
-        run: uv python install 3.12
-      - name: Install deps
+          FIXTURE: ${{ inputs.self-test-fixture }}
+          CALLER: ${{ github.workflow_ref }}
         run: |
-          if [ -f pyproject.toml ]; then
-            uv sync --all-extras || pip install -e .
-          elif [ -f requirements.txt ]; then
-            pip install -r requirements.txt
+          directory=.
+          if [[ -n "$FIXTURE" ]]; then
+            case "$GITHUB_REPOSITORY" in
+              tobyrosen/oss-workflows) ;;
+              *) echo "::error::Fixture mode is restricted to the fleet-ci host repositories"; exit 1 ;;
+            esac
+            case "$CALLER" in
+              "$GITHUB_REPOSITORY/.github/workflows/self-test.yml@"*) ;;
+              *) echo "::error::Fixture mode requires the fleet-ci self-test caller"; exit 1 ;;
+            esac
+            case "$FIXTURE" in
+              python-lint|python-test|python-format|python-clean|python-zero-tests|python-minimum-version|python-unlocked-requirements|python-unlocked-package|python-audit-clean|python-audit-vulnerable|node-test|node-zero-tests|node-only-failure)
+                directory="tests/fixtures/$FIXTURE" ;;
+              *) echo "::error::Unknown self-test fixture"; exit 1 ;;
+            esac
           fi
-          pip install pytest pytest-cov bandit pip-audit
-      - name: Run pytest
-        run: |
-          if [ -d tests ] || [ -d test ]; then
-            pytest --cov --cov-report=xml || echo "No tests collected"
+          echo "fixture=$FIXTURE" >> "$GITHUB_OUTPUT"
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+          cd "$directory"
+          if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg || -f uv.lock ]] ||
+             [[ -n "$(git ls-files -- '*.py' ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f package.json ]]; then echo "js=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ -f go.mod ]]; then echo "go=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ -f composer.json ]]; then echo "php=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ -f .pre-commit-config.yaml ]]; then echo "pre-commit=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ -f Cargo.toml ]]; then
+            rust_dir=$directory
           else
-            echo "No tests directory — skipping pytest"
+            manifest=$(find . -maxdepth 3 -type d \( -name target -o -name node_modules -o -name .git \) -prune \
+              -o -type f -name Cargo.toml -print | LC_ALL=C sort | sed -n '1p')
+            rust_dir=
+            if [[ -n "$manifest" ]]; then rust_dir="$directory/${manifest%/Cargo.toml}"; fi
           fi
-      - name: Run bandit (Python security scan)
-        run: bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll || true
-        continue-on-error: true
-      - name: Run pip-audit (dependency CVE scan)
-        run: pip-audit --strict || true
-        continue-on-error: true
+          if [[ -n "$rust_dir" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "rust-dir=$rust_dir" >> "$GITHUB_OUTPUT"
+          fi
+          locks=$(git ls-files -- 'package-lock.json' 'npm-shrinkwrap.json' 'pnpm-lock.yaml' 'yarn.lock' \
+            'bun.lock*' 'Cargo.lock' 'composer.lock' 'go.mod' 'uv.lock' 'poetry.lock' 'Pipfile.lock' \
+            'requirements*.txt' 'Gemfile.lock' 'mix.lock' 'pubspec.lock' 'gradle.lockfile' \
+            'packages.lock.json' 'conan.lock' 'Package.resolved' 'renv.lock' 'pom.xml' \
+            ':!tests/fixtures/**' ':!test/fixtures/**')
+          if [[ -n "$locks" ]]; then echo "dependencies=true" >> "$GITHUB_OUTPUT"; fi
 
-  js:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-js-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    needs: detect
-    if: needs.detect.outputs.js == 'true'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - name: Scan Git history with gitleaks
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        run: |
+          version=8.21.2
+          case "$(uname -m)" in
+            x86_64) arch=x64 ;;
+            aarch64) arch=arm64 ;;
+            *) echo "::error::Unsupported gitleaks runner architecture"; exit 1 ;;
+          esac
+          archive="gitleaks_${version}_linux_${arch}.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$version/$archive" |
+            tar -xz -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 .
+
+      - name: Set up uv
+        id: uv-setup
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.fixture == '') }}
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: false
+
+      - name: Select and install project Python
+        id: python-setup
+        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.pre-commit == 'true') }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          request=3.12
+          if [[ -f .python-version ]]; then
+            request=$(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^[[:space:]]*$/d' .python-version)
+            if [[ -z "$request" || "$request" == *$'\n'* ]]; then
+              echo "::error::.python-version must specify one Python version"
+              exit 1
+            fi
+          elif [[ -f pyproject.toml ]]; then
+            # Metadata parsing needs TOML support before the project interpreter is installed.
+            request=$(uv run --no-config --no-project --python '>=3.11' --with packaging python -I - <<'PY'
+          import json
+          import subprocess
+          import tomllib
+
+          from packaging.specifiers import SpecifierSet
+          from packaging.version import Version
+
+          with open("pyproject.toml", "rb") as file:
+              requirement = tomllib.load(file).get("project", {}).get("requires-python")
+          if not requirement:
+              print("3.12")
+          else:
+              downloads = json.loads(subprocess.check_output([
+                  "uv", "python", "list", "--no-config", "--only-downloads",
+                  "--all-versions", "--output-format", "json", "cpython",
+              ]))
+              versions = {
+                  Version(item["version"]) for item in downloads if item["variant"] == "default"
+              }
+              compatible = set(SpecifierSet(requirement).filter(versions))
+              if not compatible:
+                  raise SystemExit(f"No downloadable CPython satisfies project.requires-python: {requirement}")
+              minors = {version.release[:2] for version in compatible}
+              minor = (3, 12) if (3, 12) in minors else min(minors)
+              latest = max(
+                  (version for version in versions if version.release[:2] == minor and not version.is_prerelease),
+                  default=None,
+              )
+              # Honor patch-specific constraints when the latest patch is excluded.
+              if latest in compatible:
+                  print(".".join(map(str, minor)))
+              else:
+                  print(max(version for version in compatible if version.release[:2] == minor))
+          PY
+            )
+          fi
+          install_flags=(--no-config --no-bin)
+          if [[ "$request" =~ ^[0-9]+\.[0-9]+$ ]]; then install_flags+=(--upgrade); fi
+          uv python install "${install_flags[@]}" -- "$request"
+          python=$(uv python find --no-config --no-project --managed-python -- "$request")
+          "$python" --version
+          echo "FLEET_CI_PYTHON=$python" >> "$GITHUB_ENV"
+          dirname "$python" >> "$GITHUB_PATH"
+
+      - name: Set up Node for pre-commit
+        id: hooks-node
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.project.outputs.js == 'true' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
-          cache: "npm"
-      - name: Install deps
+
+      - name: Set up Rust for pre-commit
+        id: hooks-rust
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.project.outputs.rust == 'true' }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install pre-commit
+        id: hooks-install
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         run: |
-          if [ -f pnpm-lock.yaml ]; then
-            npm install -g pnpm && pnpm install
-          elif [ -f bun.lockb ] || [ -f bun.lock ]; then
-            npm install -g bun && bun install
-          else
-            npm install
-          fi
-      # Build — BLOCKING where a build script exists (skipped if absent).
-      # "The code builds" is a real gate; style is not.
-      - name: Build
-        run: npm run build --if-present
-      - name: Run tests
-        run: npm test --if-present
-      - name: Run npm audit
-        run: npm audit --audit-level=high || true
+          hooks="$RUNNER_TEMP/fleet-ci-hooks"
+          uv venv --no-config --python "$FLEET_CI_PYTHON" --clear "$hooks"
+          uv pip install --no-config --python "$hooks/bin/python" pre-commit
+          echo "$hooks/bin" >> "$GITHUB_PATH"
+
+      - name: Structural and safety hooks
+        if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' }}
+        env: &style-hooks
+          STYLE_HOOKS: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,markdownlint-fix,markdownlint-cli2,typos,ruff-format,prettier,rustfmt
+        run: |
+          SKIP="$STYLE_HOOKS,ruff,ruff-check,pyright,eslint,tsc,clippy" \
+            pre-commit run --all-files --show-diff-on-failure
+
+      - name: Formatting, Markdown, whitespace and typos hooks (advisory)
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' }}
+        env: *style-hooks
         continue-on-error: true
-
-  rust:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-rust-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    needs: detect
-    if: needs.detect.outputs.rust == 'true'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-      - run: cargo test --all-features
-      - run: cargo clippy --all-targets -- -D warnings
-
-  dependency-scan:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-dependency-scan-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    # OSV-Scanner (Google) scans lockfiles against the OSV.dev vulnerability DB.
-    # Replaces dependency-review-action, which requires GitHub Advanced Security
-    # (Dependency Graph + Code Security). GHAS is unavailable on the AsiaProGolf org
-    # AND on personal private repos, so dependency-review red-X'd every PR there.
-    # OSV-Scanner is free and runs on ANY repo — public, private, any org — with no
-    # GHAS dependency. We use the COMPOSITE action (not the reusable PR workflow):
-    # the reusable workflow uploads SARIF to the Security tab, which on private repos
-    # is itself a GHAS feature and would hit the same wall. The composite action runs
-    # the scanner in-container, prints findings to the job log, and fails the job on
-    # any known vuln. (Toby, 2026-06-05: keep a working check everywhere, don't skip.)
-    # NOTE: scans the whole lockfile and fails on any severity — stricter than the old
-    # fail-on-severity:high diff gate. Add a .osv-scanner.toml allowlist for false
-    # positives. Docs: https://google.github.io/osv-scanner/github-action/
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # Repo-level allowlist (osv-scanner.toml at repo root) must be passed via
-      # --config to apply GLOBALLY: auto-discovered configs are directory-local
-      # and never reach nested lockfiles (e.g. src-tauri/Cargo.lock). Entries
-      # require a reason + owner review date. (Fixed 2026-08-04; mirrors the
-      # fleet-ci central-floor+appendix fix.)
-      - name: Prepare OSV-Scanner config
         run: |
-          if [ ! -f "$GITHUB_WORKSPACE/osv-scanner.toml" ]; then
-            echo "# no repo-level allowlist" > "$GITHUB_WORKSPACE/osv-scanner.toml"
+          IFS=, read -ra hooks <<< "$STYLE_HOOKS"
+          status=0
+          for hook in "${hooks[@]}"; do
+            if grep -Eq "^[[:space:]]*-[[:space:]]*id:[[:space:]]*['\"]?${hook}['\"]?([[:space:]]|$)" .pre-commit-config.yaml; then
+              pre-commit run "$hook" --all-files --show-diff-on-failure || status=$?
+            fi
+          done
+          exit "$status"
+
+      - name: Check patch whitespace (advisory)
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        continue-on-error: true
+        run: git show --check --oneline --first-parent --diff-merges=first-parent HEAD
+
+      # Hooks and builds may change the checkout. Each path starts from the source revision.
+      - name: Restore checkout before Python checks
+        id: python-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.python == 'true' }}
+        run: &restore-checkout |
+          git reset --hard "$GITHUB_SHA"
+          git clean -ffdx
+
+      - name: Install project dependencies
+        id: python-install
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-checkout.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          if [[ -f uv.lock ]]; then
+            UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --python "$FLEET_CI_PYTHON" --locked --all-extras
+          else
+            uv venv --python "$FLEET_CI_PYTHON" .venv
+            if [[ -f requirements.txt ]]; then
+              uv pip install --python .venv/bin/python -r requirements.txt
+            fi
+            if [[ -f setup.py || -f setup.cfg ]] ||
+               { [[ -f pyproject.toml ]] && grep -Eq '^\[(build-system|project|tool\.poetry)\]' pyproject.toml; }; then
+              extras=
+              if [[ -f pyproject.toml ]] && grep -Eq '^dev[[:space:]]*=' pyproject.toml; then extras='[dev]'; fi
+              uv pip install --python .venv/bin/python -e ".$extras"
+            fi
           fi
-      - uses: google/osv-scanner-action/osv-scanner-action@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+
+      - name: Audit Python dependencies
+        id: python-audit
+        if: ${{ !cancelled() && steps.python-install.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        run: |
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-audit.XXXXXX")
+          log="$audit_dir/audit.log"
+          trap 'rm -rf -- "$audit_dir"' EXIT
+          # Audit universal lock entries too, including versions for other markers and groups.
+          uv run --no-config --no-project --python .venv/bin/python --with 'tomli; python_version < "3.11"' \
+            python -I - "$audit_dir" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              import tomli as tomllib
+
+          packages = set()
+          lock = Path("uv.lock")
+          if lock.is_file():
+              with lock.open("rb") as file:
+                  for package in tomllib.load(file).get("package", []):
+                      if any(package["source"].get(kind) == "." for kind in ("editable", "virtual", "directory")):
+                          continue
+                      packages.add((package["name"], package["version"]))
+
+          installed = json.loads(subprocess.check_output([
+              "uv", "pip", "list", "--no-config", "--python", ".venv/bin/python", "--format", "json",
+          ]))
+          for package in installed:
+              location = package.get("editable_project_location")
+              if location and Path(location).resolve() == Path.cwd():
+                  continue
+              packages.add((package["name"], package["version"]))
+
+          # Pip-audit accepts only one pin per name in each audit.
+          versions_by_name = {}
+          for name, version in sorted(packages):
+              versions_by_name.setdefault(name, []).append(version)
+          audit_dir = Path(sys.argv[1])
+          batches = max(map(len, versions_by_name.values()), default=1)
+          for index in range(batches):
+              with (audit_dir / f"{index}.txt").open("w", encoding="utf-8") as file:
+                  for name, versions in versions_by_name.items():
+                      if index < len(versions):
+                          print(f"{name}=={versions[index]}", file=file)
+          PY
+          status=0
+          for requirements in "$audit_dir"/*.txt; do
+            uvx --no-config --python .venv/bin/python pip-audit --strict --disable-pip --no-deps \
+              --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
+          done
+          if [[ "$FIXTURE" == python-audit-vulnerable && "$status" == 1 ]] &&
+             grep -Eq '^h11[[:space:]]+0\.14\.0[[:space:]]+(GHSA-vqfr-h8mv-ghfj|PYSEC-2026-348|CVE-2025-43859)[[:space:]]' "$log"; then
+            echo "known-finding=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Install Python checks
+        id: python-tools
+        if: ${{ !cancelled() && steps.python-audit.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          tools=(ruff pytest pytest-cov bandit)
+          if [[ -f pyrightconfig.json ]] ||
+             { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pyright\]' pyproject.toml; }; then
+            tools+=(pyright)
+          fi
+          uv pip install --python .venv/bin/python "${tools[@]}"
+
+      - name: Ruff lint
+        id: lint
+        if: ${{ !cancelled() && steps.python-tools.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          status=0
+          ruff check . || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Pyright type check
+        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          if [[ -f pyrightconfig.json ]] ||
+             { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pyright\]' pyproject.toml; }; then
+            pyright --pythonpath "$(command -v python)"
+          fi
+
+      - name: Pytest
+        id: test
+        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          files=$(git ls-files -- 'test_*.py' '*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
+            ':!tests/fixtures/**' ':!test/fixtures/**')
+          if [[ -n "$FIXTURE" || -n "$files" || -f pytest.ini || -f .pytest.ini ]] ||
+             { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pytest(\.ini_options)?\]' pyproject.toml; }; then
+            status=0
+            pytest --cov --cov-report=xml || status=$?
+            echo "status=$status" >> "$GITHUB_OUTPUT"
+            if [[ "$status" == 5 ]]; then echo "::error::Pytest collected zero tests"; fi
+            exit "$status"
+          else
+            echo "::notice::No Python tests found"
+          fi
+
+      - name: Bandit
+        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll
+
+      - name: Ruff format (advisory)
+        id: format
+        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        continue-on-error: true
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          status=0
+          ruff format --check . || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Restore checkout before Node checks
+        id: node-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' }}
+        run: *restore-checkout
+
+      - name: Set up Node
+        id: node-setup
+        if: ${{ !cancelled() && steps.node-checkout.outcome == 'success' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install Node dependencies
+        id: node-install
+        if: ${{ !cancelled() && steps.node-setup.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          if [[ -f pnpm-lock.yaml ]]; then
+            manager=pnpm
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [[ -f bun.lock || -f bun.lockb ]]; then
+            manager=bun
+            npm install --global bun
+            bun install --frozen-lockfile
+          elif [[ -f yarn.lock ]]; then
+            manager=yarn
+            corepack enable
+            if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile; else yarn install --immutable; fi
+          else
+            manager=npm
+            if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then npm ci; else npm install; fi
+          fi
+          echo "manager=$manager" >> "$GITHUB_OUTPUT"
+
+      - name: ESLint
+        id: eslint
+        if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: &node-manager
+          PACKAGE_MANAGER: ${{ steps.node-install.outputs.manager }}
+        run: |
+          shopt -s nullglob
+          flat=(eslint.config.*)
+          legacy=(.eslintrc.*)
+          if (( ! ${#flat[@]} && ! ${#legacy[@]} )) && [[ ! -f .eslintrc ]] &&
+             ! node -e 'process.exit(require("./package.json").eslintConfig ? 0 : 1)'; then
+            exit 0
+          fi
+          if (( ! ${#flat[@]} )); then export ESLINT_USE_FLAT_CONFIG=false; fi
+          if [[ "$PACKAGE_MANAGER" == yarn ]]; then
+            yarn exec eslint --max-warnings=0 .
+          else
+            ./node_modules/.bin/eslint --max-warnings=0 .
+          fi
+
+      - name: TypeScript type check
+        id: typescript
+        if: ${{ !cancelled() && steps.eslint.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *node-manager
+        run: |
+          shopt -s nullglob
+          if [[ -f tsconfig.json ]]; then configs=(tsconfig.json); else configs=(tsconfig.*.json); fi
+          for config in "${configs[@]}"; do
+            if [[ "$PACKAGE_MANAGER" == yarn ]]; then
+              yarn exec tsc --noEmit --project "$config"
+            else
+              ./node_modules/.bin/tsc --noEmit --project "$config"
+            fi
+          done
+
+      - name: Build Node or Astro project
+        id: node-build
+        if: ${{ !cancelled() && steps.typescript.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *node-manager
+        run: |
+          if node -e 'process.exit(typeof require("./package.json").scripts?.build === "string" ? 0 : 1)'; then
+            "$PACKAGE_MANAGER" run build
+          else
+            shopt -s nullglob
+            astro_configs=(astro.config.*)
+            if (( ${#astro_configs[@]} )); then
+              if [[ "$PACKAGE_MANAGER" == yarn ]]; then yarn exec astro build; else ./node_modules/.bin/astro build; fi
+            fi
+          fi
+
+      - name: Run Node tests
+        id: node-test
+        if: ${{ !cancelled() && steps.node-build.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *node-manager
+        run: |
+          set -o pipefail
+          files=$(git ls-files -- '*.test.*' '*.spec.*' 'test.*' 'test-*' 'test_*' ':(glob)**/test/**/*' ':(glob)**/tests/**/*' \
+            ':(glob)**/__tests__/**/*' ':!tests/fixtures/**' ':!test/fixtures/**' | sed -nE '/\.(c|m)?(js|ts)x?$/p')
+          if node -e 'process.exit(typeof require("./package.json").scripts?.test === "string" ? 0 : 1)'; then
+            test_script=$(node -p 'require("./package.json").scripts.test')
+            if [[ "$test_script" == *--passWithNoTests* || "$test_script" == *--if-present* ]]; then
+              echo "::error::The Node test script suppresses missing tests"
+              exit 1
+            fi
+          elif [[ -n "$files" ]]; then
+            echo "::error::Node test files exist but package.json has no test script"
+            exit 1
+          else
+            echo "::notice::No Node tests found"
+            exit 0
+          fi
+          log=$(mktemp)
+          status=0
+          CI=true FORCE_COLOR=0 "$PACKAGE_MANAGER" run test 2>&1 | tee "$log" || status=$?
+          if [[ "$status" == 0 && -n "$files" ]]; then
+            if grep -Eq '^# tests [0-9]+$' "$log"; then
+              # Node TAP can count a file as a passing test when filters exclude every test in it.
+              if ! awk '/^[[:space:]]*# Subtest:/ && ! /\.(c|m)?(js|ts)x?$/ { found=1 } END { exit !found }' "$log"; then
+                status=1
+              fi
+            elif ! grep -Eiq '^[[:space:]]*Tests:[[:space:]]+([1-9][0-9]*[[:space:]]*(passed|total)|.*,[[:space:]]*[1-9][0-9]*[[:space:]]+total)|^[[:space:]✔✓]*[1-9][0-9]*[[:space:]]+(passing|passed|pass|tests? passed)([[:space:]]|$)|^Total:[[:space:]]+[1-9][0-9]*$' "$log"; then
+              status=1
+            fi
+            if [[ "$status" != 0 ]]; then
+              echo "::error::Node test command reported no tests or no recognizable positive test count"
+            fi
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Audit Node dependencies
+        id: node-audit
+        if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *node-manager
+        run: |
+          case "$PACKAGE_MANAGER" in
+            npm) npm audit --audit-level=high ;;
+            pnpm) pnpm audit --audit-level=high ;;
+            bun) bun audit --audit-level=high ;;
+            yarn) echo "Yarn lockfiles are audited by OSV-Scanner" ;;
+          esac
+
+      - name: Prettier (advisory)
+        id: prettier
+        if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        continue-on-error: true
+        run: |
+          shopt -s nullglob
+          configs=(.prettierrc.* prettier.config.*)
+          if [[ -x node_modules/.bin/prettier ]]; then
+            ./node_modules/.bin/prettier --check .
+          elif [[ -f .prettierrc ]] || (( ${#configs[@]} )) ||
+               node -e 'process.exit(require("./package.json").prettier ? 0 : 1)'; then
+            npm exec --yes --package=prettier@3 -- prettier --check .
+          fi
+
+      - name: Restore checkout before Go checks
+        id: go-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.go == 'true' }}
+        run: *restore-checkout
+
+      - name: Set up Go
+        id: go-setup
+        if: ${{ !cancelled() && steps.go-checkout.outcome == 'success' }}
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build Go project
+        id: go-build
+        if: ${{ !cancelled() && steps.go-setup.outcome == 'success' }}
+        run: go build ./...
+
+      - name: Run Go vet
+        id: go-vet
+        if: ${{ !cancelled() && steps.go-build.outcome == 'success' }}
+        run: go vet ./...
+
+      - name: Run Go tests
+        if: ${{ !cancelled() && steps.go-vet.outcome == 'success' }}
+        run: |
+          log=$(mktemp)
+          go test -json ./... | tee "$log"
+          if [[ -n "$(git ls-files -- '*_test.go')" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
+            echo "::error::Go test collected zero tests"
+            exit 1
+          fi
+
+      - name: Restore checkout before Rust checks
+        id: rust-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.rust == 'true' }}
+        run: *restore-checkout
+
+      - name: Set up Rust
+        id: rust-setup
+        if: ${{ !cancelled() && steps.rust-checkout.outcome == 'success' }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Install Tauri system dependencies
+        id: rust-dependencies
+        if: ${{ !cancelled() && steps.rust-setup.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.rust-dir }}
+        run: |
+          if grep -qi tauri Cargo.toml; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          fi
+
+      - name: Run Rust tests
+        id: rust-test
+        if: ${{ !cancelled() && steps.rust-dependencies.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.rust-dir }}
+        run: |
+          log=$(mktemp)
+          cargo test --all-features | tee "$log"
+          if { [[ -n "$(git ls-files -- ':(glob)**/tests/**/*.rs')" ]] ||
+               git grep -qE '^[[:space:]]*#\[(test|tokio::test|async_std::test)(\]|[(])' -- '*.rs'; } &&
+             ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then
+            echo "::error::Cargo test ran zero tests"
+            exit 1
+          fi
+
+      - name: Run Clippy
+        if: ${{ !cancelled() && steps.rust-test.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.rust-dir }}
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Restore checkout before PHP checks
+        id: php-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.php == 'true' }}
+        run: *restore-checkout
+
+      - name: Set up PHP
+        id: php-setup
+        if: ${{ !cancelled() && steps.php-checkout.outcome == 'success' }}
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: "8.3"
+          tools: composer:v2
+          coverage: none
+
+      - name: Install PHP dependencies
+        id: php-install
+        if: ${{ !cancelled() && steps.php-setup.outcome == 'success' }}
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Check PHP syntax and build
+        id: php-build
+        if: ${{ !cancelled() && steps.php-install.outcome == 'success' }}
+        run: |
+          git ls-files -z -- '*.php' | xargs -0 -r -n 1 php -l
+          if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["build"]) ? 0 : 1);'; then
+            composer run-script --no-interaction build
+          fi
+
+      - name: Run PHP tests
+        if: ${{ !cancelled() && steps.php-build.outcome == 'success' }}
+        run: |
+          files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
+          if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
+            log=$(mktemp)
+            composer run-script --no-interaction test | tee "$log"
+            if [[ -n "$files" ]] &&
+               ! grep -Eq 'Tests:[[:space:]]+[1-9][0-9]*|OK \([1-9][0-9]* tests?' "$log"; then
+              echo "::error::PHP test script reported no positive test count"
+              exit 1
+            fi
+          elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
+            vendor/bin/phpunit --fail-on-empty-test-suite
+          fi
+
+      - name: Restore checkout before OSV-Scanner
+        id: dependency-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.dependencies == 'true' }}
+        run: *restore-checkout
+
+      - name: Prepare optional repo OSV-Scanner config
+        id: osv-config
+        if: ${{ !cancelled() && steps.dependency-checkout.outcome == 'success' }}
+        run: |
+          if [[ ! -f osv-scanner.toml ]]; then printf '# No repo-level ignores\n' > osv-scanner.toml; fi
+
+      - name: Scan dependencies with OSV-Scanner
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
+        uses: google/osv-scanner-action/osv-scanner-action@a345acffa64b0eaede81a3d9aae6141214d9c8fc # v2.6.0
         with:
           scan-args: |-
             --recursive
             --config /github/workspace/osv-scanner.toml
             ./
 
-  # Two fleet security layers share one PR-only job to avoid the per-job
-  # 1-minute billing minimum. Socket blocks when configured; Semgrep blocks.
-  # Socket free tier = 1,000 scans/mo, which is why this is PR-only.
-  # Semgrep blocking since 2026-08-19; Trivy config scan removed 2026-08-19
-  # (no IaC in fleet callers; VPS weekly image scan retained).
-  security-scan:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (the mrfixcode-gate consumes them).
-    concurrency:
-      group: ci-security-scan-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    needs: detect
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Socket supply-chain scan (blocking when configured)
-        env:
-          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          if [ -z "$SOCKET_CLI_API_TOKEN" ]; then
-            echo "Socket scan skipped — no SOCKET_SECURITY_API_KEY in caller context"
-            exit 0
-          fi
-          npm install --global socket@1.1.147
-          repo_name=${GITHUB_REPOSITORY#*/}
-          # --org: Socket-side org slug (one org spans all three GitHub
-          # namespaces). Provisional org created 2026-08-07; if it is ever
-          # renamed, this is the one central line to update.
-          socket scan create \
-            --org=demo-i61vr \
-            --report \
-            --report-level=error \
-            --no-interactive \
-            --repo="$repo_name" \
-            --branch="$GITHUB_HEAD_REF" \
-            .
-      # BLOCKING since 2026-08-19 (Toby-approved) — ends the 2026-08-07 advisory
-      # tuning window. `--error` already exits non-zero on a finding; dropping
-      # continue-on-error is what turns that into a failed job.
-      #
-      # EXACTLY ONE rule is excluded, fleet-wide, by rule id:
-      #   yaml.github-actions.security.secrets-inherit.secrets-inherit
-      # Why: it fires on `secrets: inherit` in a caller's own workflow file, which
-      # is precisely how a fleet caller hands SOCKET_SECURITY_API_KEY to THIS
-      # shared workflow. It flags our own CI wiring, not the repo's code.
-      # Excluded by rule id rather than by path so every other finding under
-      # .github/workflows/ still blocks. REVISIT 2026-10-01.
-      - name: Semgrep CE (SAST, blocking)
-        run: |
-          pip install semgrep==1.172.0
-          semgrep scan \
-            --error \
-            --config p/python \
-            --config p/javascript \
-            --config p/typescript \
-            --config p/dockerfile \
-            --config p/github-actions \
-            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
-            --exclude='**/.venv/**' \
-            --exclude='**/node_modules/**' \
-            --exclude='**/target/**' \
-            --exclude='**/tests/fixtures/**' \
-            --exclude='**/test/fixtures/**' \
-            .
+      - name: Restore checkout before Semgrep
+        id: security-checkout
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        run: *restore-checkout
 
-  # Session-link hygiene — BLOCKING. Claude sessions must not leak
-  # Claude-Session trailers / claude.ai/code URLs into public commit history
-  # (fleet rule, Toby 2026-07-31). PR-only, like dependency-scan.
-  session-links:
-    # Cancel superseded PR runs (cost cut): group per repo+ref+job so a
-    # new push to the same PR ref cancels the in-flight run instead of
-    # billing it to completion. Scoped to pull_request only — main-push
-    # runs are never cancelled (downstream automation consumes them).
-    concurrency:
-      group: ci-session-links-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-      - name: Reject PR commits containing Claude session links
-        # SHAs land via env (not inline interpolation) per workflow-injection
-        # hygiene, and are format-checked before use in git commands.
+      - name: Semgrep baseline and repository rules
+        if: ${{ !cancelled() && steps.security-checkout.outcome == 'success' && steps.uv-setup.outcome == 'success' }}
+        run: |
+          rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
+          for directory in .semgrep semgrep-rules .semgrep-rules; do
+            if [[ -d "$directory" ]]; then rules+=(--config "$directory"); fi
+          done
+          # The security scanner has its own runtime and scans all project types.
+          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" \
+            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
+            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
+            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
+
+      - name: Check commit messages for session links
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          case "$BASE_SHA$HEAD_SHA" in (*[!0-9a-f]*)
-            echo "::error::Unexpected SHA format"; exit 1;;
-          esac
-
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          fi
-
-          if git log --format=%B "$BASE_SHA".."$HEAD_SHA" | grep -E 'Claude-Session:|claude\.ai/code/'; then
-            echo "::error::Commit message(s) include Claude session-link trailers. Rewrite the offending commit(s) locally with an interactive rebase and force-push the PR branch; these trailers must not reach public history."
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Unexpected commit SHA"
             exit 1
           fi
+          messages=$(git log --format=%B "$BASE_SHA..$HEAD_SHA")
+          if grep -Eq 'Claude-Session:|claude\.ai/code/' <<< "$messages"; then
+            echo "::error::PR commit messages contain session links"
+            exit 1
+          fi
+
+      - name: Record fixture job result
+        id: fixture-result
+        if: ${{ !cancelled() && steps.project.outputs.fixture != '' }}
+        env:
+          RESULT: ${{ job.status }}
+          NODE_TEST: ${{ steps.node-test.outcome }}
+          NODE_AUDIT: ${{ steps.node-audit.outcome }}
+          PRETTIER: ${{ steps.prettier.outcome }}
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          PYTHON_AUDIT: ${{ steps.python-audit.outcome }}
+          KNOWN_FINDING: ${{ steps.python-audit.outputs.known-finding }}
+        run: |
+          if [[ "$FIXTURE" == python-audit-clean && "$PYTHON_AUDIT" != success ]]; then
+            echo "::error::Expected the strict Python audit to pass"
+            exit 1
+          fi
+          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then
+            if [[ "$PYTHON_AUDIT" != failure || "$KNOWN_FINDING" != true ]]; then
+              echo "::error::Expected the strict Python audit to report the known h11 advisory"
+              exit 1
+            fi
+            echo "Strict Python audit found the known advisory for h11 0.14.0"
+          fi
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+          echo "node-sequence=$NODE_TEST $NODE_AUDIT $PRETTIER" >> "$GITHUB_OUTPUT"
