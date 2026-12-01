@@ -341,15 +341,17 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             policy_root="$SCAN_POLICY/base"
             source="$SCAN_POLICY/source"
-            mkdir "$source"
+            baseline="$SCAN_POLICY/baseline"
+            mkdir "$source" "$baseline"
             git checkout-index --all --prefix="$source/"
+            git -C "$policy_root" checkout-index --all --prefix="$baseline/"
             # Use tracked source without Git's untracked-file exclusions or proposed Semgrep policy.
-            find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
+            find "$source" "$baseline" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
             include_dir=$(mktemp -d "$SCAN_POLICY/semgrep-includes.XXXXXX")
             ignore_name=.${include_dir##*/}
             validation="$SCAN_POLICY/semgrep-policy-check"
             mkdir "$validation"
-            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" "$PWD" "$validation" <<'PY'
+            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" "$PWD" "$validation" "$baseline" <<'PY'
           import os
           import re
           import sys
@@ -398,8 +400,9 @@ jobs:
                   if validate:
                       (parent / "policy-check.py").touch()
 
-          base, source, fragments, ignore_name, proposed, validation = sys.argv[1:]
+          base, source, fragments, ignore_name, proposed, validation, baseline = sys.argv[1:]
           project_ignores(Path(base), Path(source), Path(fragments) / "base", ignore_name)
+          project_ignores(Path(base), Path(baseline), Path(fragments) / "baseline", ignore_name)
           project_ignores(Path(proposed), Path(validation), Path(fragments) / "proposed",
                           ignore_name, validate=True)
           PY
@@ -430,30 +433,59 @@ jobs:
             --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**')
           "${semgrep[@]}" "${scan[@]}" .
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            # Recheck changed files without inline allowances. Identical base files
-            # have already been scanned with their reviewed inline allowances.
-            base_sha=$(git -C "$policy_root" rev-parse HEAD)
-            changed=$(python3 -I - "$proposed_checkout" "$base_sha" <<'PY'
-          import os
-          import subprocess
+            # A reviewed inline allowance can carry forward only across unchanged match lines.
+            # Omitting --error keeps scan errors blocking and lets the comparison decide findings.
+            "${semgrep[@]}" "${scan[@]:1}" --disable-nosem --json --output "$SCAN_POLICY/proposed.json" .
+            (
+              cd "$baseline"
+              "${semgrep[@]}" "${scan[@]:1}" --disable-nosem --json --output "$SCAN_POLICY/base.json" .
+            )
+            python3 -I - "$SCAN_POLICY" "$baseline" "$source" <<'PY'
+          import json
           import sys
+          from collections import Counter
+          from difflib import SequenceMatcher
+          from functools import cache
           from pathlib import Path
 
-          checkout, base_sha = sys.argv[1:]
-          def paths(*args):
-              output = subprocess.check_output(["git", "-C", checkout, *args])
-              return {Path(os.fsdecode(path)) for path in output.split(b"\0") if path}
+          policy, base, proposed = map(Path, sys.argv[1:])
 
-          changed = paths("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", base_sha)
-          for path in paths("ls-files", "-z") - changed:
-              if path.is_file():
-                  path.unlink()
-          print("true" if any(path.is_file() for path in changed) else "false")
+          def results(name):
+              return json.loads((policy / name).read_text(encoding="utf-8"))["results"]
+
+          def key(finding, start_line, end_line):
+              return (finding["check_id"], finding["path"], start_line, finding["start"]["col"],
+                      end_line, finding["end"]["col"])
+
+          @cache
+          def unchanged_blocks(path):
+              before, after = base / path, proposed / path
+              if not before.is_file() or not after.is_file():
+                  return ()
+              old_lines = before.read_bytes().splitlines(keepends=True)
+              new_lines = after.read_bytes().splitlines(keepends=True)
+              if old_lines == new_lines:
+                  return ((0, 0, len(old_lines)),)
+              return SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks()
+
+          reviewed = Counter(key(finding, finding["start"]["line"], finding["end"]["line"])
+                             for finding in results("base.json"))
+          failed = False
+          for finding in results("proposed.json"):
+              first, last = finding["start"]["line"], finding["end"]["line"]
+              # Semgrep end positions are exclusive, including an end in column one.
+              last_content = last - (finding["end"]["col"] == 1 and last > first)
+              for old, new, length in unchanged_blocks(finding["path"]):
+                  if new < first <= last_content <= new + length:
+                      previous = key(finding, first + old - new, last + old - new)
+                      if reviewed[previous]:
+                          reviewed[previous] -= 1
+                          break
+              else:
+                  print(f"::error::{finding['path']!r}:{first}: new or changed Semgrep finding {finding['check_id']!r}")
+                  failed = True
+          sys.exit(failed)
           PY
-            )
-            if [[ "$changed" == true ]]; then
-              "${semgrep[@]}" "${scan[@]}" --disable-nosem .
-            fi
           fi
 
       - name: Remove temporary scan checkouts
