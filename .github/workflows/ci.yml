@@ -337,18 +337,15 @@ jobs:
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
-          policy=$PWD
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            policy="$SCAN_POLICY/base"
-          fi
           scratch=$(mktemp -d "$RUNNER_TEMP/fleet-ci-bandit.XXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           bandit_python=$FLEET_CI_PYTHON
           if ! "$bandit_python" -I -c 'import sys; raise SystemExit(sys.version_info < (3, 12))'; then
             bandit_python=3.12
           fi
-          uv run --no-config --no-project --python "$bandit_python" --with bandit==1.9.4 \
-            python -I - "$policy" "$scratch" <<'PY'
+          run_bandit() {
+            uv run --no-config --no-project --python "$bandit_python" --with bandit==1.9.4 \
+              python -I - "$1" "$scratch" <<'PY'
           import configparser
           import re
           import sys
@@ -436,6 +433,16 @@ jobs:
               sys.argv += ["--configfile", str(config)]
           main()
           PY
+          }
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            result=0
+            echo "Checking Bandit with the base revision's policy"
+            run_bandit "$SCAN_POLICY/base" || result=$?
+            echo "Checking Bandit with the proposed revision's policy"
+            run_bandit "$PWD" || result=$?
+            exit "$result"
+          fi
+          run_bandit "$PWD"
 
       - name: Snapshot Python lock for dependency audit
         id: python-audit-lock

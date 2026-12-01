@@ -31,7 +31,8 @@ set `with: { allow-no-tests: true }` in the caller to accept exit code 5. Other 
 Shared CI runs Bandit 1.9.4 with its built-in rules. The Bandit step uses a local text check for
 `bandit.plugins` in `pyproject.toml`, `setup.cfg` and `setup.py`, and for distribution names starting
 with `bandit-` or `bandit_` in `uv.lock`, `requirements*.txt` and `pyproject.toml`. Matches and unknown
-enabled test IDs fail CI. Pull requests use the base revision for both the text check and the Bandit config.
+enabled test IDs fail CI. On pull requests, Bandit scans the proposed code twice, once with the base
+revision's policy and once with the proposed revision's policy. Both passes must succeed.
 
 Node, PHP, Go and Rust test steps fail if the test command fails or if detected tests yield no evidence
 that any tests ran.
