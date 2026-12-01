@@ -800,20 +800,63 @@ jobs:
             echo "::notice::No Node tests found"
             exit 0
           fi
-          log=$(mktemp)
+          results=$(mktemp -d "$RUNNER_TEMP/fleet-ci-node-tests.XXXXXX")
+          trap 'rm -rf -- "$results"' EXIT
+          # Add a second reporter for node --test while preserving the caller's reporter and destination.
+          cat > "$results/count.cjs" <<'JS'
+          module.exports = async function* (events) {
+            let fileTests = null;
+            let total = null;
+            for await (const { type, data } of events) {
+              if (type !== 'test:summary') continue;
+              if (data.file) fileTests = (fileTests ?? 0) + data.counts.tests;
+              else total = data.counts.tests;
+            }
+            // The aggregate can count an empty test file as one passing test.
+            if (fileTests !== null || total !== null) yield (fileTests ?? total) + '\n';
+          };
+          JS
+          cat > "$results/node" <<'BASH'
+          #!/usr/bin/env bash
+          test_mode=false
+          reporters=0
+          destinations=0
+          for option do
+            case "${option%%=*}" in
+              --) break ;;
+              --test) test_mode=true ;;
+              --test-reporter) reporters=$((reporters + 1)) ;;
+              --test-reporter-destination) destinations=$((destinations + 1)) ;;
+            esac
+          done
+          if [[ "$test_mode" == true && "${NODE_OPTIONS:-}" != *--test-reporter* ]]; then
+            count=$(mktemp "$FLEET_CI_NODE_RESULTS/count.XXXXXX")
+            extra=(--test-reporter="$FLEET_CI_NODE_RESULTS/count.cjs" --test-reporter-destination="$count")
+            if (( reporters == 0 && destinations == 0 )); then extra+=(--test-reporter=tap); fi
+            if (( reporters <= 1 && destinations == 0 )); then extra+=(--test-reporter-destination=stdout); fi
+            exec "$FLEET_CI_NODE" "${extra[@]}" "$@"
+          fi
+          exec "$FLEET_CI_NODE" "$@"
+          BASH
+          chmod +x "$results/node"
+
           status=0
-          CI=true FORCE_COLOR=0 "$PACKAGE_MANAGER" run test 2>&1 | tee "$log" || status=$?
-          if [[ "$status" == 0 && -n "$files" ]]; then
-            if grep -Eq '^# tests [0-9]+$' "$log"; then
-              # Node TAP can count a file as a passing test when filters exclude every test in it.
-              if ! awk '/^[[:space:]]*# Subtest:/ && ! /\.(c|m)?(js|ts)x?$/ { found=1 } END { exit !found }' "$log"; then
+          FLEET_CI_NODE=$(command -v node) FLEET_CI_NODE_RESULTS="$results" \
+            PATH="$results:$PATH" CI=true FORCE_COLOR=0 "$PACKAGE_MANAGER" run test 2>&1 | tee "$results/output" || status=$?
+          if [[ "$status" == 0 ]]; then
+            shopt -s nullglob
+            counts=("$results"/count.??????)
+            if (( ${#counts[@]} )) && grep -Eq '^[0-9]+$' "${counts[@]}"; then
+              if ! grep -Eq '^[1-9][0-9]*$' "${counts[@]}"; then status=1; fi
+            elif grep -Eq '^# tests [0-9]+$' "$results/output"; then
+              if ! awk '/^[[:space:]]*# Subtest:/ && ! /\.(c|m)?(js|ts)x?$/ { found=1 } END { exit !found }' "$results/output"; then
                 status=1
               fi
-            elif ! grep -Eiq '^[[:space:]]*Tests:[[:space:]]+([1-9][0-9]*[[:space:]]*(passed|total)|.*,[[:space:]]*[1-9][0-9]*[[:space:]]+total)|^[[:space:]✔✓]*[1-9][0-9]*[[:space:]]+(passing|passed|pass|tests? passed)([[:space:]]|$)|^Total:[[:space:]]+[1-9][0-9]*$' "$log"; then
+            elif grep -Eiq '^[[:space:]]*Tests:[[:space:]]+0([[:space:]]+total|$)|^[[:space:]]*0 passing([[:space:]]|$)|^Total:[[:space:]]+0$' "$results/output"; then
               status=1
             fi
             if [[ "$status" != 0 ]]; then
-              echo "::error::Node test command reported no tests or no recognizable positive test count"
+              echo "::error::Node test command reported zero tests"
             fi
           fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
