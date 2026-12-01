@@ -39,7 +39,7 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     # The self-test verifies the real job and step outcomes for expected failures.
     continue-on-error: >-
-      ${{ inputs.self-test-fixture != '' &&
+      ${{ inputs.self-test-fixture != '' && !startsWith(github.event_name, 'pull_request_') &&
           contains(fromJSON('["tobyrosen/oss-workflows"]'), github.repository) &&
           startsWith(github.workflow_ref, format('{0}/.github/workflows/self-test.yml@', github.repository)) }}
     outputs:
@@ -50,6 +50,12 @@ jobs:
       fixture-result: ${{ steps.fixture-result.outputs.result }}
       node-sequence: ${{ steps.fixture-result.outputs.node-sequence }}
     steps:
+      - name: Reject unsupported pull request events
+        if: ${{ startsWith(github.event_name, 'pull_request_') }}
+        run: |
+          echo "::error::Use the pull_request event to validate proposed changes"
+          exit 1
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
