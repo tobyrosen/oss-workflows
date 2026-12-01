@@ -1033,8 +1033,10 @@ jobs:
         if: ${{ !cancelled() && steps.go-vet.outcome == 'success' }}
         run: |
           log=$(mktemp)
+          trap 'rm -f -- "$log"' EXIT
+          eligible=$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}yes{{end}}' ./...)
           go test -json ./... | tee "$log"
-          if [[ -n "$(git ls-files -- '*_test.go')" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
+          if [[ -n "$eligible" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
             echo "::error::Go test collected zero tests"
             exit 1
           fi
