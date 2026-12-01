@@ -204,18 +204,16 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          config=osv-scanner.toml
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ! -f "$config" ]]; then
-            # The Docker action can read a temporary config inside the mounted workspace.
-            config=$(mktemp .fleet-ci-osv.XXXXXX)
+          revision=$GITHUB_SHA
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then revision=$BASE_SHA; fi
+          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$revision^{commit}"; then
+            echo "::error::Cannot read the policy revision for OSV-Scanner"
+            exit 1
           fi
+          # The Docker action can read a temporary config inside the mounted workspace.
+          config=$(mktemp .fleet-ci-osv.XXXXXX)
           echo "path=$config" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
-              echo "::error::Cannot read the pull request base revision for OSV-Scanner"
-              exit 1
-            fi
-            python3 -I - "$BASE_SHA" "$config" <<'PY'
+          python3 -I - "$revision" "$config" <<'PY'
           import subprocess
           import sys
           from collections import deque
@@ -232,7 +230,7 @@ jobs:
                   continue
               if part == b"..":
                   if not path:
-                      sys.exit("OSV-Scanner config link escapes the base revision")
+                  sys.exit("OSV-Scanner config link escapes its policy revision")
                   path.pop()
                   continue
               entry = b"/".join([*path, part])
@@ -242,14 +240,14 @@ jobs:
               if not record:
                   if not links:
                       break  # An absent root config leaves the temporary file empty.
-                  sys.exit("OSV-Scanner config link has a missing target in the base revision")
+                  sys.exit("OSV-Scanner config link has a missing target in its policy revision")
               mode = record.split(b" ", 1)[0]
               blob = revision + b":" + entry
               if mode == b"120000":
                   links += 1
                   target = subprocess.check_output([b"git", b"show", blob])
                   if not target or target.startswith(b"/") or b"\0" in target or links > 40:
-                      sys.exit("OSV-Scanner config must resolve to a regular file in the base revision")
+                      sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
                   pending.extendleft(reversed([part or b"." for part in target.split(b"/")]))
               elif mode == b"040000" and pending:
                   path.append(part)
@@ -258,11 +256,10 @@ jobs:
                       subprocess.run([b"git", b"show", blob], stdout=config, check=True)
                   break
               else:
-                  sys.exit("OSV-Scanner config must resolve to a regular file in the base revision")
+                  sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
           else:
-              sys.exit("OSV-Scanner config link resolves to a directory in the base revision")
+              sys.exit("OSV-Scanner config link resolves to a directory in its policy revision")
           PY
-          fi
 
       - name: Scan dependencies with OSV-Scanner
         if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
@@ -276,7 +273,7 @@ jobs:
             ./
 
       - name: Remove temporary OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' && steps.osv-config.outputs.path != 'osv-scanner.toml' }}
+        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' }}
         env:
           OSV_CONFIG: ${{ steps.osv-config.outputs.path }}
         run: rm -f -- "$OSV_CONFIG"
