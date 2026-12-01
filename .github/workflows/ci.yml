@@ -168,8 +168,53 @@ jobs:
               echo "::error::Cannot read the pull request base revision for OSV-Scanner"
               exit 1
             fi
-            base_config=$(git ls-tree --name-only "$BASE_SHA" -- osv-scanner.toml)
-            if [[ -n "$base_config" ]]; then git show "$BASE_SHA":osv-scanner.toml > "$config"; fi
+            python3 -I - "$BASE_SHA" "$config" <<'PY'
+          import subprocess
+          import sys
+          from collections import deque
+
+          revision, output = sys.argv[1:]
+          revision = revision.encode()
+          pending = deque([b"osv-scanner.toml"])
+          path = []
+          links = 0
+
+          while pending:
+              part = pending.popleft()
+              if part == b".":
+                  continue
+              if part == b"..":
+                  if not path:
+                      sys.exit("OSV-Scanner config link escapes the base revision")
+                  path.pop()
+                  continue
+              entry = b"/".join([*path, part])
+              record = subprocess.check_output([
+                  b"git", b"--literal-pathspecs", b"ls-tree", b"-z", b"--full-tree", revision, b"--", entry,
+              ])
+              if not record:
+                  if not links:
+                      break  # An absent root config leaves the temporary file empty.
+                  sys.exit("OSV-Scanner config link has a missing target in the base revision")
+              mode = record.split(b" ", 1)[0]
+              blob = revision + b":" + entry
+              if mode == b"120000":
+                  links += 1
+                  target = subprocess.check_output([b"git", b"show", blob])
+                  if not target or target.startswith(b"/") or b"\0" in target or links > 40:
+                      sys.exit("OSV-Scanner config must resolve to a regular file in the base revision")
+                  pending.extendleft(reversed([part or b"." for part in target.split(b"/")]))
+              elif mode == b"040000" and pending:
+                  path.append(part)
+              elif mode in (b"100644", b"100755") and not pending:
+                  with open(output, "wb") as config:
+                      subprocess.run([b"git", b"show", blob], stdout=config, check=True)
+                  break
+              else:
+                  sys.exit("OSV-Scanner config must resolve to a regular file in the base revision")
+          else:
+              sys.exit("OSV-Scanner config link resolves to a directory in the base revision")
+          PY
           fi
 
       - name: Scan dependencies with OSV-Scanner
