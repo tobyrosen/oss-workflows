@@ -33,6 +33,8 @@ defaults:
 
 jobs:
   ci:
+    needs: socket
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     concurrency:
       group: "ci-${{ github.repository }}-${{ github.ref }}"
@@ -43,6 +45,12 @@ jobs:
       python-format: ${{ steps.format.outputs.status }}
       node-test: ${{ steps.node-test.outputs.status }}
     steps:
+      - name: Check Socket scan result
+        if: ${{ needs.socket.result != 'success' && needs.socket.result != 'skipped' }}
+        run: |
+          echo "::error::Socket scan did not succeed"
+          exit 1
+
       - name: Reject unsupported pull request events
         if: ${{ github.event_name == 'merge_group' || startsWith(github.event_name, 'pull_request_') }}
         run: |
@@ -53,7 +61,8 @@ jobs:
           fi
           exit 1
 
-      - name: Check out repository
+      - &checkout
+        name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -684,36 +693,6 @@ jobs:
           node-version: "22"
           package-manager-cache: false
 
-      - name: Socket supply-chain scan (blocking when configured)
-        # GitHub withholds the API key from fork pull requests.
-        if: >-
-          ${{ !cancelled() && steps.project.outcome == 'success' &&
-              (github.event_name == 'push' || github.event_name == 'schedule' ||
-               (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
-        env:
-          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
-            echo "Socket scan skipped because no API key was provided by the caller"
-            exit 0
-          fi
-          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
-          trap 'rm -rf -- "$socket_dir"' EXIT
-          (
-            unset SOCKET_CLI_API_TOKEN
-            cd "$socket_dir"
-            npm install --global --prefix "$socket_dir" socket@1.1.147
-          )
-          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
-            "$socket_dir/bin/socket" scan create \
-              --org=demo-i61vr \
-              --report \
-              --report-level=error \
-              --no-interactive \
-              --repo="${GITHUB_REPOSITORY#*/}" \
-              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
-              .
-
       - name: Audit Node dependencies
         id: node-audit
         if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.js == 'true' }}
@@ -1225,3 +1204,37 @@ jobs:
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
             vendor/bin/phpunit --fail-on-empty-test-suite
           fi
+
+  socket:
+    # GitHub withholds the API key from fork pull requests.
+    if: >-
+      ${{ github.event_name == 'push' || github.event_name == 'schedule' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+
+      - name: Socket supply-chain scan (blocking when configured)
+        env:
+          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
+            echo "Socket scan skipped because no API key was provided by the caller"
+            exit 0
+          fi
+          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
+          trap 'rm -rf -- "$socket_dir"' EXIT
+          (
+            unset SOCKET_CLI_API_TOKEN
+            cd "$socket_dir"
+            npm install --global --prefix "$socket_dir" socket@1.1.147
+          )
+          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
+            "$socket_dir/bin/socket" scan create \
+              --org=demo-i61vr \
+              --report \
+              --report-level=error \
+              --no-interactive \
+              --repo="${GITHUB_REPOSITORY#*/}" \
+              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+              .
