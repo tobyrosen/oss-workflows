@@ -408,17 +408,45 @@ jobs:
                 "${semgrep[@]}" --x-ls --strict --no-git-ignore --x-semgrepignore-filename "$ignore_name" . > /dev/null
               fi
             )
-            flags+=(--no-git-ignore --disable-nosem --x-semgrepignore-filename "$ignore_name")
+            flags+=(--no-git-ignore --x-semgrepignore-filename "$ignore_name")
+            proposed_checkout=$PWD
             cd "$source"
           fi
           for directory in .semgrep semgrep-rules .semgrep-rules; do
             if [[ -d "$policy_root/$directory" ]]; then rules+=(--config "$policy_root/$directory"); fi
           done
           # The security scanner has its own runtime and scans all project types.
-          "${semgrep[@]}" --error --strict "${rules[@]}" "${flags[@]}" \
-            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
-            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
-            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
+          scan=(--error --strict "${rules[@]}" "${flags[@]}"
+            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit
+            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**'
+            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**')
+          "${semgrep[@]}" "${scan[@]}" .
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Recheck changed files without inline allowances. Identical base files
+            # have already been scanned with their reviewed inline allowances.
+            base_sha=$(git -C "$policy_root" rev-parse HEAD)
+            changed=$(python3 -I - "$proposed_checkout" "$base_sha" <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          checkout, base_sha = sys.argv[1:]
+          def paths(*args):
+              output = subprocess.check_output(["git", "-C", checkout, *args])
+              return {Path(os.fsdecode(path)) for path in output.split(b"\0") if path}
+
+          changed = paths("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", base_sha)
+          for path in paths("ls-files", "-z") - changed:
+              if path.is_file():
+                  path.unlink()
+          print("true" if any(path.is_file() for path in changed) else "false")
+          PY
+            )
+            if [[ "$changed" == true ]]; then
+              "${semgrep[@]}" "${scan[@]}" --disable-nosem .
+            fi
+          fi
 
       - name: Remove temporary scan checkouts
         if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
