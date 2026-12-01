@@ -193,19 +193,15 @@ jobs:
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
         if: ${{ !cancelled() && steps.project.outcome == 'success' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          revision=$GITHUB_SHA
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then revision=$BASE_SHA; fi
-          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$revision^{commit}"; then
-            echo "::error::Cannot read the policy revision for OSV-Scanner"
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$GITHUB_SHA^{commit}"; then
+            echo "::error::Cannot read the checked-out revision for OSV-Scanner"
             exit 1
           fi
           # The Docker action can read temporary configs inside the mounted workspace.
           config_dir=$(mktemp -d .fleet-ci-osv.XXXXXX)
           echo "directory=$config_dir" >> "$GITHUB_OUTPUT"
-          python3 -I - "$revision" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$config_dir" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 -I - "$GITHUB_SHA" "$config_dir" <<'PY'
           import subprocess
           import sys
           from collections import deque
@@ -250,15 +246,8 @@ jobs:
                       sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
               sys.exit("OSV-Scanner config link resolves to a directory in its policy revision")
 
-          revision, proposed_revision, event, directory = sys.argv[1:]
-          directory = Path(directory)
-          policy = resolve_config(revision)
-          (directory / "base.toml").write_bytes(policy)
-          if event == "pull_request":
-              proposed = resolve_config(proposed_revision)
-              if proposed != policy:
-                  (directory / "proposed.toml").write_bytes(proposed)
-                  print("changed=true")
+          revision, directory = sys.argv[1:]
+          (Path(directory) / "osv-scanner.toml").write_bytes(resolve_config(revision))
           PY
 
       - name: Scan dependencies with OSV-Scanner
@@ -269,18 +258,7 @@ jobs:
             --recursive
             --allow-no-lockfiles
             --no-ignore
-            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/base.toml
-            ./
-
-      - name: Scan dependencies with proposed OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.changed == 'true' }}
-        uses: *osv-scanner
-        with:
-          scan-args: |-
-            --recursive
-            --allow-no-lockfiles
-            --no-ignore
-            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/osv-scanner.toml
             ./
 
       - name: Set up uv
@@ -733,15 +711,7 @@ jobs:
         uses: *osv-scanner
         with:
           scan-args: |-
-            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/base.toml
-            --lockfile ./${{ steps.osv-config.outputs.directory }}/package-lock.json
-
-      - name: Scan generated npm lock with proposed OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.changed == 'true' && steps.node-audit.outputs.generated-lock == 'true' }}
-        uses: *osv-scanner
-        with:
-          scan-args: |-
-            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/osv-scanner.toml
             --lockfile ./${{ steps.osv-config.outputs.directory }}/package-lock.json
 
       - name: Remove temporary OSV-Scanner inputs
