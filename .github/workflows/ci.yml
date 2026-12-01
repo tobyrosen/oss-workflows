@@ -105,7 +105,7 @@ jobs:
              { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; }; then
             echo "pytest=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$(git ls-files -- 'test_*.py' '*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
+          elif [[ -n "$(git ls-files -- ':(glob)**/test_*.py' ':(glob)**/*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
                   ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
             echo "pytest=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
@@ -341,11 +341,10 @@ jobs:
           trap 'rm -rf -- "$scratch"' EXIT
           uv run --no-config --no-project --python 3.12 --with bandit python -I - "$policy" "$scratch" <<'PY'
           import configparser
+          import subprocess
           import sys
           import tomllib
           from pathlib import Path
-
-          from bandit.cli.main import main
 
           policy, scratch = map(Path, sys.argv[1:])
 
@@ -356,6 +355,43 @@ jobs:
               if not path.is_file() or not path.resolve().is_relative_to(policy.resolve()):
                   raise SystemExit(f"Bandit policy must be a regular file within its revision: {name}")
               return path
+
+          pyproject = policy_file("pyproject.toml")
+          project = tomllib.loads(pyproject.read_text(encoding="utf-8")) if pyproject else {}
+          # Install reviewed wheels in a tool directory. Building a project or processing
+          # its .pth files would execute code before the scan.
+          deps = []
+          if policy_file("uv.lock"):
+              exported = scratch / "requirements.txt"
+              subprocess.run(["uv", "export", "--no-config", "--frozen", "--all-extras",
+                              "--no-emit-workspace", "--output-file", str(exported)],
+                             cwd=policy, check=True, stdout=subprocess.DEVNULL)
+              deps += ["-r", str(exported)]
+          else:
+              requirements = policy_file("requirements.txt")
+              if requirements:
+                  deps += ["-r", str(requirements)]
+              metadata = project.get("project", {})
+              static = [*metadata.get("dependencies", []),
+                        *metadata.get("optional-dependencies", {}).get("dev", [])]
+              setup = policy_file("setup.cfg")
+              if setup:
+                  parser = configparser.ConfigParser(interpolation=None)
+                  parser.read(setup, encoding="utf-8")
+                  static += parser.get("options", "install_requires", fallback="").splitlines()
+              if static:
+                  declared = scratch / "project-requirements.txt"
+                  declared.write_text("\n".join(static) + "\n", encoding="utf-8")
+                  deps += ["-r", str(declared)]
+          if deps:
+              plugins = scratch / "plugins"
+              subprocess.run(["uv", "pip", "install", "--no-config", "--no-build",
+                              "--python", sys.executable, "--target", str(plugins), *deps],
+                             cwd=policy, check=True)
+              # Add the wheel directory directly so Python never interprets its .pth files.
+              sys.path.append(str(plugins))
+
+          from bandit.cli.main import main
 
           # Explicit --ini keeps Bandit from searching the scanned tree for .bandit.
           ini = policy_file(".bandit")
@@ -370,11 +406,8 @@ jobs:
           else:
               ini = scratch / ".bandit"
               ini.write_text("[bandit]\n", encoding="utf-8")
-              pyproject = policy_file("pyproject.toml")
-              if pyproject:
-                  with pyproject.open("rb") as stream:
-                      if "bandit" in tomllib.load(stream).get("tool", {}):
-                          config = pyproject
+              if "bandit" in project.get("tool", {}):
+                  config = pyproject
 
           sys.argv = ["bandit", "-r", ".", "-x", "./tests,./test,./.venv,./venv,./node_modules", "-ll",
                       "--ini", str(ini)]
@@ -416,14 +449,13 @@ jobs:
             baseline="$SCAN_POLICY/baseline"
             mkdir "$source" "$baseline"
             git checkout-index --all --prefix="$source/"
-            git -C "$policy_root" checkout-index --all --prefix="$baseline/"
             # Use tracked source without Git's untracked-file exclusions or proposed Semgrep policy.
-            find "$source" "$baseline" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
+            find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
             include_dir=$(mktemp -d "$SCAN_POLICY/semgrep-includes.XXXXXX")
             ignore_name=.${include_dir##*/}
             validation="$SCAN_POLICY/semgrep-policy-check"
             mkdir "$validation"
-            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" "$PWD" "$validation" "$baseline" <<'PY'
+            uv run --no-config --no-project --python 3.12 python -I - "$policy_root" "$source" "$include_dir" "$ignore_name" "$PWD" "$validation" "$baseline" <<'PY'
           import os
           import re
           import sys
@@ -433,7 +465,7 @@ jobs:
           include = re.compile(rb"[ \t]*:include[ \t]*([^ \t]*)[ \t]*")
           line_end = re.compile(rb"( *\r?\n)")
 
-          def project_ignores(base, source, fragments, ignore_name, validate=False):
+          def project_ignores(base, source, fragments, ignore_name, make_parents=False, validate=False):
               base, source = base.resolve(), source.resolve()
               fragments.mkdir()
 
@@ -446,7 +478,7 @@ jobs:
               fragment_count = 0
               for ignore in base.rglob(".semgrepignore"):
                   parent = source / ignore.parent.relative_to(base)
-                  if validate:
+                  if make_parents:
                       parent.mkdir(parents=True, exist_ok=True)
                   elif not parent.is_dir():
                       continue
@@ -474,9 +506,10 @@ jobs:
 
           base, source, fragments, ignore_name, proposed, validation, baseline = sys.argv[1:]
           project_ignores(Path(base), Path(source), Path(fragments) / "base", ignore_name)
-          project_ignores(Path(base), Path(baseline), Path(fragments) / "baseline", ignore_name)
+          project_ignores(Path(base), Path(baseline), Path(fragments) / "baseline", ignore_name,
+                          make_parents=True)
           project_ignores(Path(proposed), Path(validation), Path(fragments) / "proposed",
-                          ignore_name, validate=True)
+                          ignore_name, make_parents=True, validate=True)
           PY
             proposed_rules=()
             for directory in .semgrep semgrep-rules .semgrep-rules; do
@@ -506,13 +539,11 @@ jobs:
             # A reviewed inline allowance can carry forward only across unchanged match lines.
             # Omitting --error keeps scan errors blocking and lets the comparison decide findings.
             "${semgrep[@]}" "${scan[@]}" --disable-nosem --json --output "$SCAN_POLICY/proposed.json" .
-            (
-              cd "$baseline"
-              # SARIF preserves the scanner's explicit in-source suppression record.
-              "${semgrep[@]}" "${scan[@]}" --sarif --output "$SCAN_POLICY/base.sarif" .
-            )
-            python3 -I - "$SCAN_POLICY" "$baseline" "$source" <<'PY' || result=$?
+            uv run --no-config --no-project --python 3.12 python -I - "$SCAN_POLICY" "$baseline" "$source" \
+              "$policy_root" "${semgrep[@]}" "${scan[@]}" <<'PY' || result=$?
           import json
+          import shutil
+          import subprocess
           import sys
           from collections import Counter
           from difflib import SequenceMatcher
@@ -520,10 +551,10 @@ jobs:
           from pathlib import Path
           from urllib.parse import unquote
 
-          policy, base, proposed = map(Path, sys.argv[1:])
-
-          def results(name):
-              return json.loads((policy / name).read_text(encoding="utf-8"))["results"]
+          policy, base, proposed, base_checkout = map(Path, sys.argv[1:5])
+          proposed_findings = json.loads((policy / "proposed.json").read_text(encoding="utf-8"))["results"]
+          if not proposed_findings:
+              sys.exit(0)
 
           def key(finding, start_line, end_line):
               return (finding["check_id"], finding["path"], start_line, finding["start"]["col"],
@@ -540,9 +571,25 @@ jobs:
                   return ((0, 0, len(old_lines)),)
               return SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks()
 
+          # Only proposed matches in files that also exist in the base can inherit an allowance.
+          base_checkout = base_checkout.resolve()
+          targets = set()
+          for path in {finding["path"] for finding in proposed_findings}:
+              original = base_checkout / path
+              if original.is_relative_to(base_checkout) and original.is_file() and original.resolve() == original:
+                  destination = base / path
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(original, destination)
+                  targets.add(path)
+
           reviewed = Counter()
-          baseline = json.loads((policy / "base.sarif").read_text(encoding="utf-8"))
-          for run in baseline["runs"]:
+          sarif = policy / "base.sarif"
+          # Historical parse failures cannot grant an allowance. The proposed scan stays strict.
+          baseline = {}
+          if targets and subprocess.run([*sys.argv[5:], "--sarif", "--output", str(sarif), "."],
+                                        cwd=base).returncode == 0:
+              baseline = json.loads(sarif.read_text(encoding="utf-8"))
+          for run in baseline.get("runs", []):
               for finding in run.get("results", []):
                   if not any(item["kind"] == "inSource" for item in finding.get("suppressions", [])):
                       continue
@@ -552,7 +599,7 @@ jobs:
                   reviewed[(finding["ruleId"], path, span["startLine"], span["startColumn"],
                             span["endLine"], span["endColumn"])] += 1
           failed = False
-          for finding in results("proposed.json"):
+          for finding in proposed_findings:
               first, last = finding["start"]["line"], finding["end"]["line"]
               # Semgrep end positions are exclusive, including an end in column one.
               last_content = last - (finding["end"]["col"] == 1 and last > first)
@@ -689,6 +736,11 @@ jobs:
           else
             if [[ ! -f package-lock.json && ! -f npm-shrinkwrap.json ]]; then
               npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit
+              lock=$(mktemp "$RUNNER_TEMP/fleet-ci-npm-lock.XXXXXX")
+              cp -- package-lock.json "$lock"
+              checksum=$(sha256sum "$lock")
+              echo "npm-lock=$lock" >> "$GITHUB_OUTPUT"
+              echo "npm-lock-sha=${checksum%% *}" >> "$GITHUB_OUTPUT"
               if [[ -n "$OSV_CONFIG_DIR" ]]; then
                 cp -- package-lock.json "$GITHUB_WORKSPACE/$OSV_CONFIG_DIR/package-lock.json"
                 echo "generated-lock=true" >> "$GITHUB_OUTPUT"
@@ -762,6 +814,9 @@ jobs:
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
         if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' }}
+        env: &audited-npm-lock
+          AUDITED_NPM_LOCK: ${{ steps.node-audit.outputs.npm-lock }}
+          AUDITED_NPM_LOCK_SHA: ${{ steps.node-audit.outputs.npm-lock-sha }}
         run: &install-node-dependencies |
           if [[ -f pnpm-lock.yaml ]]; then
             manager=pnpm
@@ -777,7 +832,19 @@ jobs:
             if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile; else yarn install --immutable; fi
           else
             manager=npm
-            if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then npm ci; else npm install; fi
+            if [[ ! -f package-lock.json && ! -f npm-shrinkwrap.json ]]; then
+              if [[ -z "$AUDITED_NPM_LOCK" || ! -f "$AUDITED_NPM_LOCK" ]]; then
+                echo "::error::The audited npm lock is missing"
+                exit 1
+              fi
+              checksum=$(sha256sum "$AUDITED_NPM_LOCK")
+              if [[ "${checksum%% *}" != "$AUDITED_NPM_LOCK_SHA" ]]; then
+                echo "::error::The audited npm lock changed before install"
+                exit 1
+              fi
+              cp -- "$AUDITED_NPM_LOCK" package-lock.json
+            fi
+            npm ci --package-lock=true
           fi
           echo "manager=$manager" >> "$GITHUB_OUTPUT"
 
@@ -992,7 +1059,13 @@ jobs:
         id: node-install
         if: ${{ !cancelled() && steps.node-setup.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
+        env: *audited-npm-lock
         run: *install-node-dependencies
+
+      - name: Remove temporary npm audit lock
+        if: ${{ always() && steps.node-audit.outputs.npm-lock != '' }}
+        env: *audited-npm-lock
+        run: rm -f -- "$AUDITED_NPM_LOCK"
 
       - name: ESLint
         id: eslint
@@ -1025,7 +1098,6 @@ jobs:
           type_script=$(node -p '["typecheck", "type-check", "check:types"].find(name => typeof require("./package.json").scripts?.[name] === "string") || ""')
           if [[ -n "$type_script" ]]; then
             "$PACKAGE_MANAGER" run "$type_script"
-            exit
           fi
           if [[ -f tsconfig.json ]]; then configs=(tsconfig.json); else configs=(tsconfig.*.json); fi
           if (( ${#configs[@]} == 0 )); then exit 0; fi
@@ -1037,6 +1109,7 @@ jobs:
             compiler=()
           fi
           if (( ${#compiler[@]} == 0 )); then
+            if [[ -n "$type_script" ]]; then exit 0; fi
             if node -e 'const pkg = require("./package.json"); process.exit(["dependencies", "devDependencies"].some(key => pkg[key]?.typescript) ? 0 : 1)'; then
               echo "::error::The project declares TypeScript but its compiler is unavailable"
               exit 1
@@ -1091,6 +1164,7 @@ jobs:
           # Add a second reporter for node --test while preserving the caller's reporter and destination.
           cat > "$results/count.cjs" <<'JS'
           const { resolve } = require('node:path');
+          const { env } = require('node:process');
           module.exports = async function* (events) {
             let fileTests = null;
             let total = null;
@@ -1102,31 +1176,37 @@ jobs:
               if (data.file) fileTests = (fileTests ?? 0) + data.counts.tests;
               else total = data.counts.tests;
             }
-            // A file with no registered tests can emit only a synthetic passing file wrapper.
+            // Unfiltered file wrappers can contain successful top-level assertions.
+            const countedWrappers = env.FLEET_CI_NODE_FILTERED === 'true' ? fileWrappers : 0;
             if (fileTests !== null || total !== null) {
-              yield (fileTests ?? Math.max(0, total - fileWrappers)) + '\n';
+              yield (fileTests ?? Math.max(0, total - countedWrappers)) + '\n';
             }
           };
           JS
           cat > "$results/node" <<'BASH'
           #!/usr/bin/env bash
           test_mode=false
+          filtered=false
           reporters=0
           destinations=0
-          for option do
+          read -r -a defaults <<< "${NODE_OPTIONS:-}"
+          for option in "${defaults[@]}" "$@"; do
+            option=${option#\"}
             case "${option%%=*}" in
               --) break ;;
               --test) test_mode=true ;;
+              --test-name-pattern|--test-skip-pattern) filtered=true ;;
               --test-reporter) reporters=$((reporters + 1)) ;;
               --test-reporter-destination) destinations=$((destinations + 1)) ;;
             esac
           done
-          if [[ "$test_mode" == true && "${NODE_OPTIONS:-}" != *--test-reporter* ]]; then
+          if [[ "$test_mode" == true ]]; then
             count=$(mktemp "$FLEET_CI_NODE_RESULTS/count.XXXXXX")
-            extra=(--test-reporter="$FLEET_CI_NODE_RESULTS/count.cjs" --test-reporter-destination="$count")
-            if (( reporters == 0 && destinations == 0 )); then extra+=(--test-reporter=tap); fi
-            if (( reporters <= 1 && destinations == 0 )); then extra+=(--test-reporter-destination=stdout); fi
-            exec "$FLEET_CI_NODE" "${extra[@]}" "$@"
+            # Prepend both lists ahead of caller options to preserve reporter/destination pairs.
+            extra="--test-reporter=\"$FLEET_CI_NODE_RESULTS/count.cjs\" --test-reporter-destination=\"$count\""
+            if (( reporters == 0 && destinations == 0 )); then extra+=" --test-reporter=tap"; fi
+            if (( reporters <= 1 && destinations == 0 )); then extra+=" --test-reporter-destination=stdout"; fi
+            NODE_OPTIONS="$extra ${NODE_OPTIONS:-}" FLEET_CI_NODE_FILTERED="$filtered" exec "$FLEET_CI_NODE" "$@"
           fi
           exec "$FLEET_CI_NODE" "$@"
           BASH
@@ -1146,9 +1226,10 @@ jobs:
               status=1
             elif [[ -n "$files" ]]; then
               echo "::error::Node test files exist but the test command produced no recognizable test count"
-              status=1
+              echo "status=1" >> "$GITHUB_OUTPUT"
+              exit 1
             fi
-            if [[ "$status" != 0 ]] && ! grep -Fq 'no recognizable test count' "$results/output"; then
+            if [[ "$status" != 0 ]]; then
               echo "::error::Node test command reported zero tests"
             fi
           fi
