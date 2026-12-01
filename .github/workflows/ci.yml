@@ -190,7 +190,8 @@ jobs:
           args=(--no-banner --redact --exit-code 1)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
-            validation=()
+            proposed_checkout=$PWD
+            proposed_policy=()
             for file in .gitleaks.toml .gitleaksignore; do
               if [[ -e "$file" || -L "$file" ]]; then
                 if [[ ! -f "$file" || "$(realpath -- "$file")" != "$PWD/"* ]]; then
@@ -198,27 +199,29 @@ jobs:
                   exit 1
                 fi
                 case "$file" in
-                  .gitleaks.toml) validation+=(--config "$PWD/$file") ;;
-                  .gitleaksignore) validation+=(--gitleaks-ignore-path "$PWD/$file") ;;
+                  .gitleaks.toml) proposed_policy+=(--config "$PWD/$file") ;;
+                  .gitleaksignore) proposed_policy+=(--gitleaks-ignore-path "$PWD/$file") ;;
                 esac
               fi
             done
-            if (( ${#validation[@]} )); then
-              mkdir "$download/empty"
-              "$download/gitleaks" dir "${args[@]}" "${validation[@]}" "$download/empty"
-            fi
             # Resolve config, fingerprints and diff attributes with the base worktree's own index.
             cd "$SCAN_POLICY/base"
             log_flags="--full-history --no-ext-diff --no-textconv"
-            "$download/gitleaks" git "${args[@]}" --log-opts="$log_flags --all $GITHUB_SHA" .
+            result=0
+            "$download/gitleaks" git "${args[@]}" --log-opts="$log_flags --all $GITHUB_SHA" . || result=$?
             # Honor historical inline allowances in the full scan, then forbid new ones in PR commits.
-            args+=(--ignore-gitleaks-allow)
-            "$download/gitleaks" git "${args[@]}" --log-opts="$log_flags $BASE_SHA..$GITHUB_SHA" .
+            "$download/gitleaks" git "${args[@]}" --ignore-gitleaks-allow \
+              --log-opts="$log_flags $BASE_SHA..$GITHUB_SHA" . || result=$?
             if [[ "$(git rev-parse "$GITHUB_SHA^1")" == "$BASE_SHA" ]] &&
                git cat-file -e "$GITHUB_SHA^2" 2>/dev/null; then
-              "$download/gitleaks" git "${args[@]}" \
-                --log-opts="$log_flags --diff-merges=first-parent --max-count=1 $GITHUB_SHA" .
+              "$download/gitleaks" git "${args[@]}" --ignore-gitleaks-allow \
+                --log-opts="$log_flags --diff-merges=first-parent --max-count=1 $GITHUB_SHA" . || result=$?
             fi
+            # Run the prospective push policy too, including any files its config extends.
+            cd "$proposed_checkout"
+            "$download/gitleaks" git "${args[@]}" "${proposed_policy[@]}" \
+              --log-opts="$log_flags --all $GITHUB_SHA" . || result=$?
+            exit "$result"
           else
             "$download/gitleaks" git "${args[@]}" .
           fi
@@ -291,8 +294,7 @@ jobs:
               proposed = resolve_config(proposed_revision)
               if proposed != policy:
                   (directory / "proposed.toml").write_bytes(proposed)
-                  (directory / "empty").mkdir()
-                  print("validate=true")
+                  print("changed=true")
           PY
 
       - name: Scan dependencies with OSV-Scanner
@@ -306,15 +308,16 @@ jobs:
             --config /github/workspace/${{ steps.osv-config.outputs.directory }}/base.toml
             ./
 
-      - name: Validate proposed OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.validate == 'true' }}
+      - name: Scan dependencies with proposed OSV-Scanner config
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.changed == 'true' }}
         uses: *osv-scanner
         with:
           scan-args: |-
-            --offline
+            --recursive
             --allow-no-lockfiles
+            --no-ignore
             --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
-            ./${{ steps.osv-config.outputs.directory }}/empty
+            ./
 
       - name: Remove temporary OSV-Scanner configs
         if: ${{ !cancelled() && steps.osv-config.outputs.directory != '' }}
@@ -336,6 +339,9 @@ jobs:
         run: |
           semgrep=(uvx --no-config --python 3.12 semgrep@1.172.0 scan --metrics=off)
           rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
+          common=(--strict --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit
+            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**'
+            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**')
           policy_root=$PWD
           flags=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -427,20 +433,18 @@ jobs:
             if [[ -d "$policy_root/$directory" ]]; then rules+=(--config "$policy_root/$directory"); fi
           done
           # The security scanner has its own runtime and scans all project types.
-          scan=(--error --strict "${rules[@]}" "${flags[@]}"
-            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit
-            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**'
-            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**')
-          "${semgrep[@]}" "${scan[@]}" .
+          scan=("${common[@]}" "${rules[@]}" "${flags[@]}")
+          result=0
+          "${semgrep[@]}" --error "${scan[@]}" . || result=$?
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # A reviewed inline allowance can carry forward only across unchanged match lines.
             # Omitting --error keeps scan errors blocking and lets the comparison decide findings.
-            "${semgrep[@]}" "${scan[@]:1}" --disable-nosem --json --output "$SCAN_POLICY/proposed.json" .
+            "${semgrep[@]}" "${scan[@]}" --disable-nosem --json --output "$SCAN_POLICY/proposed.json" .
             (
               cd "$baseline"
-              "${semgrep[@]}" "${scan[@]:1}" --disable-nosem --json --output "$SCAN_POLICY/base.json" .
+              "${semgrep[@]}" "${scan[@]}" --disable-nosem --json --output "$SCAN_POLICY/base.json" .
             )
-            python3 -I - "$SCAN_POLICY" "$baseline" "$source" <<'PY'
+            python3 -I - "$SCAN_POLICY" "$baseline" "$source" <<'PY' || result=$?
           import json
           import sys
           from collections import Counter
@@ -486,7 +490,13 @@ jobs:
                   failed = True
           sys.exit(failed)
           PY
+            # Match the push scan with the proposed rules and targeting policy.
+            cd "$proposed_checkout"
+            "${semgrep[@]}" --error "${common[@]}" \
+              --config p/python --config p/javascript --config p/typescript --config p/dockerfile \
+              --config p/github-actions "${proposed_rules[@]}" . || result=$?
           fi
+          exit "$result"
 
       - name: Remove temporary scan checkouts
         if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
