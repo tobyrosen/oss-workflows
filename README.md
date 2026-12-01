@@ -34,6 +34,6 @@ project code. Pull requests use the base revision’s policy.
 
 Node, PHP, Go and Rust test commands determine their steps’ exit status.
 
-For the blocking Socket scan on pushes and scheduled runs, pass
-`SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or use `secrets: inherit`.
-Pull requests show a skip notice because Socket manifest selection and generation require a trusted checkout.
+The blocking Socket scan runs on pushes, scheduled runs, and pull requests from the same repository
+when the caller supplies `SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or uses `secrets: inherit`.
+Socket runs before the Node dependency audit.

@@ -11,10 +11,6 @@ on:
         required: false
         type: boolean
         default: false
-      self-test-fixture:
-        description: Fixture name for the fleet-ci self-test caller
-        type: string
-        default: ""
     secrets:
       SOCKET_SECURITY_API_KEY:
         required: false
@@ -27,10 +23,6 @@ on:
         value: ${{ jobs.ci.outputs.python-format }}
       node-test:
         value: ${{ jobs.ci.outputs.node-test }}
-      fixture-result:
-        value: ${{ jobs.ci.outputs.fixture-result }}
-      node-sequence:
-        value: ${{ jobs.ci.outputs.node-sequence }}
 
 permissions:
   contents: read
@@ -43,21 +35,13 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     concurrency:
-      group: "ci-${{ github.repository }}-${{ github.ref }}${{ inputs.self-test-fixture != '' && format('-self-test-{0}', github.run_id) || '' }}"
+      group: "ci-${{ github.repository }}-${{ github.ref }}"
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    # The self-test verifies the real job and step outcomes for expected failures.
-    continue-on-error: >-
-      ${{ inputs.self-test-fixture != '' && github.event_name != 'merge_group' &&
-          !startsWith(github.event_name, 'pull_request_') &&
-          contains(fromJSON('["tobyrosen/oss-workflows"]'), github.repository) &&
-          startsWith(github.workflow_ref, format('{0}/.github/workflows/self-test.yml@', github.repository)) }}
     outputs:
       python-lint: ${{ steps.lint.outputs.status }}
       python-test: ${{ steps.test.outputs.status }}
       python-format: ${{ steps.format.outputs.status }}
       node-test: ${{ steps.node-test.outputs.status }}
-      fixture-result: ${{ steps.fixture-result.outputs.result }}
-      node-sequence: ${{ steps.fixture-result.outputs.node-sequence }}
     steps:
       - name: Reject unsupported pull request events
         if: ${{ github.event_name == 'merge_group' || startsWith(github.event_name, 'pull_request_') }}
@@ -72,32 +56,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ inputs.self-test-fixture != '' && '1' || '0' }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Detect project paths
         id: project
-        env:
-          FIXTURE: ${{ inputs.self-test-fixture }}
-          CALLER: ${{ github.workflow_ref }}
         run: |
           directory=.
-          if [[ -n "$FIXTURE" ]]; then
-            case "$GITHUB_REPOSITORY" in
-              tobyrosen/oss-workflows) ;;
-              *) echo "::error::Fixture mode is restricted to the fleet-ci host repositories"; exit 1 ;;
-            esac
-            case "$CALLER" in
-              "$GITHUB_REPOSITORY/.github/workflows/self-test.yml@"*) ;;
-              *) echo "::error::Fixture mode requires the fleet-ci self-test caller"; exit 1 ;;
-            esac
-            case "$FIXTURE" in
-              python-lint|python-test|python-format|python-clean|python-zero-tests|python-minimum-version|python-unlocked-requirements|python-unlocked-package|python-audit-clean|python-audit-vulnerable|node-test|node-zero-tests|node-only-failure)
-                directory="tests/fixtures/$FIXTURE" ;;
-              *) echo "::error::Unknown self-test fixture"; exit 1 ;;
-            esac
-          fi
-          echo "fixture=$FIXTURE" >> "$GITHUB_OUTPUT"
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
           cd "$directory"
           if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg ||
@@ -136,7 +101,7 @@ jobs:
             ':(glob)**/gradle.lockfile' ':(glob)**/packages.lock.json' ':(glob)**/conan.lock' \
             ':(glob)**/Package.resolved' ':(glob)**/renv.lock' ':(glob)**/pom.xml' "${exclude_fixtures[@]}")
           # This list drives the lockfile notice only. OSV detects its own scan inputs.
-          if [[ -z "$FIXTURE" && -z "$locks" ]]; then
+          if [[ -z "$locks" ]]; then
             manifests=$(git ls-files -- ':(glob)**/package.json' ':(glob)**/pyproject.toml' \
               ':(glob)**/Cargo.toml' ':(glob)**/go.mod' ':(glob)**/composer.json' "${exclude_fixtures[@]}")
             go_sums=$(git ls-files -- ':(glob)**/go.sum' "${exclude_fixtures[@]}")
@@ -147,7 +112,7 @@ jobs:
 
       - name: Check out trusted scan policy for pull requests
         id: scan-policy
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -160,7 +125,7 @@ jobs:
           git -c core.hooksPath=/dev/null worktree add --detach "$policy/base" "$BASE_SHA"
 
       - name: Scan Git history with gitleaks
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -220,7 +185,7 @@ jobs:
 
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -313,7 +278,7 @@ jobs:
 
       - name: Set up uv
         id: uv-setup
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.fixture == '') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: false
@@ -382,14 +347,13 @@ jobs:
           dirname "$python" >> "$GITHUB_PATH"
 
       - name: Bandit
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.python == 'true' && (github.event_name != 'pull_request' || steps.project.outputs.fixture != '' || steps.scan-policy.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.python == 'true' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
-          FIXTURE: ${{ steps.project.outputs.fixture }}
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
           policy=$PWD
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && -z "$FIXTURE" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             policy="$SCAN_POLICY/base"
           fi
           scratch=$(mktemp -d "$RUNNER_TEMP/fleet-ci-bandit.XXXXXX")
@@ -715,11 +679,8 @@ jobs:
         id: python-audit-lock
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.python == 'true' }}
         working-directory: ${{ steps.project.outputs.directory }}
-        env:
-          FIXTURE: ${{ steps.project.outputs.fixture }}
         run: |
           source=uv.lock
-          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then source=uv.fixture.lock; fi
           if [[ -f "$source" ]]; then
             lock=$(mktemp "$RUNNER_TEMP/fleet-ci-uv-lock.XXXXXX")
             cp -- "$source" "$lock"
@@ -733,7 +694,6 @@ jobs:
         if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-audit-lock.outcome == 'success' && steps.python-audit-lock.outputs.path != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
-          FIXTURE: ${{ steps.project.outputs.fixture }}
           AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
           AUDIT_LOCK_SHA: ${{ steps.python-audit-lock.outputs.sha }}
           AUDIT_PYTHON: "3.12"
@@ -797,10 +757,6 @@ jobs:
             uvx --no-config --python "$AUDIT_PYTHON" pip-audit --strict --disable-pip --no-deps \
               --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
           done
-          if [[ "$FIXTURE" == python-audit-vulnerable && "$status" == 1 ]] &&
-             grep -Eq '^h11[[:space:]]+0\.14\.0[[:space:]]+(GHSA-vqfr-h8mv-ghfj|PYSEC-2026-348|CVE-2025-43859)[[:space:]]' "$log"; then
-            echo "known-finding=true" >> "$GITHUB_OUTPUT"
-          fi
           exit "$status"
 
       - name: Remove temporary Python audit lock
@@ -810,7 +766,7 @@ jobs:
         run: rm -f -- "$AUDIT_LOCK"
 
       - name: Semgrep baseline and repository rules
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
@@ -920,7 +876,7 @@ jobs:
           exit "$result"
 
       - name: Check commit messages for session links
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -938,7 +894,7 @@ jobs:
 
       - name: Require the caller's pre-commit configuration
         if: >-
-          ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' &&
+          ${{ !cancelled() && steps.project.outcome == 'success' &&
               steps.project.outputs.pre-commit != 'true' &&
               !startsWith(github.workflow_ref, 'tobyrosen/oss-workflows/.github/workflows/ci.yml@') }}
         run: |
@@ -952,6 +908,36 @@ jobs:
         with:
           node-version: "22"
           package-manager-cache: false
+
+      - name: Socket supply-chain scan (blocking when configured)
+        # GitHub withholds the API key from fork pull requests.
+        if: >-
+          ${{ !cancelled() && steps.project.outcome == 'success' &&
+              (github.event_name == 'push' || github.event_name == 'schedule' ||
+               (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+        env:
+          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
+            echo "Socket scan skipped because no API key was provided by the caller"
+            exit 0
+          fi
+          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
+          trap 'rm -rf -- "$socket_dir"' EXIT
+          (
+            unset SOCKET_CLI_API_TOKEN
+            cd "$socket_dir"
+            npm install --global --prefix "$socket_dir" socket@1.1.147
+          )
+          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
+            "$socket_dir/bin/socket" scan create \
+              --org=demo-i61vr \
+              --report \
+              --report-level=error \
+              --no-interactive \
+              --repo="${GITHUB_REPOSITORY#*/}" \
+              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+              .
 
       - name: Audit Node dependencies
         id: node-audit
@@ -968,7 +954,7 @@ jobs:
             corepack enable
             pnpm audit --audit-level=high
           elif [[ -f bun.lock || -f bun.lockb ]]; then
-            (cd "$RUNNER_TEMP" && npm install --global bun)
+            (cd "$RUNNER_TEMP" && npm install --global bun@1.4.4)
             bun audit --audit-level=high
           elif [[ -f yarn.lock ]]; then
             echo "Yarn lockfiles are audited by OSV-Scanner"
@@ -1010,36 +996,6 @@ jobs:
           OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
         run: rm -rf -- "$OSV_CONFIG_DIR"
 
-      - name: Socket supply-chain scan (blocking when configured)
-        # GitHub withholds the API key from fork pull requests.
-        if: >-
-          ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' &&
-              (github.event_name == 'push' || github.event_name == 'schedule' ||
-               (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
-        env:
-          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
-            echo "Socket scan skipped because no API key was provided by the caller"
-            exit 0
-          fi
-          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
-          trap 'rm -rf -- "$socket_dir"' EXIT
-          (
-            unset SOCKET_CLI_API_TOKEN
-            cd "$socket_dir"
-            npm install --global --prefix "$socket_dir" socket@1.1.147
-          )
-          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
-            "$socket_dir/bin/socket" scan create \
-              --org=demo-i61vr \
-              --report \
-              --report-level=error \
-              --no-interactive \
-              --repo="${GITHUB_REPOSITORY#*/}" \
-              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
-              .
-
       - name: Remove temporary scan checkouts
         if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
         env:
@@ -1052,7 +1008,7 @@ jobs:
 
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
-        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' }}
+        if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.pre-commit == 'true' }}
         env: &audited-npm-lock
           AUDITED_NPM_LOCK: ${{ steps.node-audit.outputs.npm-lock }}
           AUDITED_NPM_LOCK_SHA: ${{ steps.node-audit.outputs.npm-lock-sha }}
@@ -1063,7 +1019,7 @@ jobs:
             pnpm install --frozen-lockfile
           elif [[ -f bun.lock || -f bun.lockb ]]; then
             manager=bun
-            npm install --global bun
+            npm install --global bun@1.4.4
             bun install --frozen-lockfile
           elif [[ -f yarn.lock ]]; then
             manager=yarn
@@ -1089,22 +1045,22 @@ jobs:
 
       - name: Set up Rust for pre-commit
         id: hooks-rust
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.project.outputs.rust == 'true' }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.project.outputs.rust == 'true' }}
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install pre-commit
         id: hooks-install
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         run: |
           hooks="$RUNNER_TEMP/fleet-ci-hooks"
-          uv venv --no-config --python 3.12 --clear "$hooks"
+          uv venv --no-config --python "$FLEET_CI_PYTHON" --clear "$hooks"
           uv pip install --no-config --python "$hooks/bin/python" pre-commit
           echo "$hooks/bin" >> "$GITHUB_PATH"
 
       - name: Structural and safety hooks
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hooks-node-install.outcome != 'failure' }}
         env:
-          SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,typos,ruff,ruff-format,pyright,prettier,eslint,rustfmt,clippy
+          SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,markdownlint-fix,markdownlint-cli2,typos,ruff-format,prettier,rustfmt,ruff,ruff-check,pyright,eslint,tsc,clippy
         run: pre-commit run --all-files --show-diff-on-failure
 
       - name: All pre-commit hooks (advisory)
@@ -1113,7 +1069,7 @@ jobs:
         run: pre-commit run --all-files --show-diff-on-failure
 
       - name: Check patch whitespace (advisory)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         continue-on-error: true
         run: git show --check --oneline --first-parent --diff-merges=first-parent HEAD
 
@@ -1150,7 +1106,6 @@ jobs:
         if: ${{ !cancelled() && steps.python-install.outcome == 'success' && steps.python-audit-lock.outputs.path == '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
-          FIXTURE: ""
           AUDIT_LOCK: ""
           AUDIT_PYTHON: .venv/bin/python
         run: *audit-python
@@ -1449,29 +1404,3 @@ jobs:
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
             vendor/bin/phpunit
           fi
-
-      - name: Record fixture job result
-        id: fixture-result
-        if: ${{ !cancelled() && steps.project.outputs.fixture != '' }}
-        env:
-          RESULT: ${{ job.status }}
-          NODE_TEST: ${{ steps.node-test.outcome }}
-          NODE_AUDIT: ${{ steps.node-audit.outcome }}
-          PRETTIER: ${{ steps.prettier.outcome }}
-          FIXTURE: ${{ steps.project.outputs.fixture }}
-          PYTHON_AUDIT: ${{ steps.python-audit.outcome }}
-          KNOWN_FINDING: ${{ steps.python-audit.outputs.known-finding }}
-        run: |
-          if [[ "$FIXTURE" == python-audit-clean && "$PYTHON_AUDIT" != success ]]; then
-            echo "::error::Expected the strict Python audit to pass"
-            exit 1
-          fi
-          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then
-            if [[ "$PYTHON_AUDIT" != failure || "$KNOWN_FINDING" != true ]]; then
-              echo "::error::Expected the strict Python audit to report the known h11 advisory"
-              exit 1
-            fi
-            echo "Strict Python audit found the known advisory for h11 0.14.0"
-          fi
-          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
-          echo "node-sequence=$NODE_TEST $NODE_AUDIT $PRETTIER" >> "$GITHUB_OUTPUT"
