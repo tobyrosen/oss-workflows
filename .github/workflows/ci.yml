@@ -1083,6 +1083,7 @@ jobs:
           type_script=$(node -p '["typecheck", "type-check", "check:types"].find(name => typeof require("./package.json").scripts?.[name] === "string") || ""')
           if [[ -n "$type_script" ]]; then
             "$PACKAGE_MANAGER" run "$type_script"
+            exit 0
           fi
           if [[ -f tsconfig.json ]]; then configs=(tsconfig.json); else configs=(tsconfig.*.json); fi
           if (( ${#configs[@]} == 0 )); then exit 0; fi
@@ -1094,7 +1095,6 @@ jobs:
             compiler=()
           fi
           if (( ${#compiler[@]} == 0 )); then
-            if [[ -n "$type_script" ]]; then exit 0; fi
             if node -e 'const pkg = require("./package.json"); process.exit(["dependencies", "devDependencies"].some(key => pkg[key]?.typescript) ? 0 : 1)'; then
               echo "::error::The project declares TypeScript but its compiler is unavailable"
               exit 1
