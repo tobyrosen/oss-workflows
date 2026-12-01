@@ -344,16 +344,22 @@ jobs:
           scratch=$(mktemp -d "$RUNNER_TEMP/fleet-ci-bandit.XXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           uv run --no-config --no-project --python 3.12 --with bandit python -I - "$policy" "$scratch" <<'PY'
+          import ast
           import configparser
           import re
           import shlex
-          import subprocess
           import sys
           import tomllib
           from pathlib import Path
-          from urllib.parse import unquote
+          from urllib.parse import unquote, urlsplit
+
+          from bandit.cli.main import _get_profile, main
+          from bandit.core.config import BanditConfig
+          from bandit.core.extension_loader import MANAGER
+          from bandit.core.utils import ConfigError, ProfileNotFound
 
           policy, scratch = map(Path, sys.argv[1:])
+          plugin_error = "Shared CI runs Bandit's built-in rules only; Bandit plugins are not supported"
 
           def policy_file(name):
               path = policy / name
@@ -366,11 +372,20 @@ jobs:
           pyproject = policy_file("pyproject.toml")
           project = tomllib.loads(pyproject.read_text(encoding="utf-8")) if pyproject else {}
 
-          def plugin_name(requirement):
-              match = re.match(r"^\s*(bandit[\w.-]*)(?=\s*(?:[<>=!~;@\[]|$))", requirement, re.I)
-              if match and match[1].lower() != "bandit":
-                  return re.sub(r"[-_.]+", "-", match[1]).lower()
-              return None
+          def distribution_name(requirement):
+              match = re.match(r"^\s*([a-zA-Z0-9][a-zA-Z0-9_.-]*)(?=\s*(?:[<>=!~;@\[(]|$))", requirement)
+              if match and not match[1].endswith(".whl"):
+                  return match[1].lower()
+              reference = re.sub(r"^(?:-e\s+|--editable(?:\s+|=))", "", requirement)
+              url = urlsplit(reference.split(maxsplit=1)[0]) if reference.strip() else None
+              if url:
+                  egg = re.search(r"(?:^|&)egg=([a-zA-Z0-9_.-]+)", url.fragment)
+                  if egg:
+                      return egg[1].lower()
+                  filename = Path(unquote(url.path)).name
+                  if filename.endswith(".whl"):
+                      return filename.split("-", 1)[0].lower()
+              return ""
 
           def requirement_lines(text):
               for line in text.replace("\\\n", " ").splitlines():
@@ -395,8 +410,14 @@ jobs:
 
           metadata = project.get("project", {})
           declarations = list(metadata.get("dependencies", []))
+          declarations.extend(project.get("build-system", {}).get("requires", []))
           for group in (*metadata.get("optional-dependencies", {}).values(), *project.get("dependency-groups", {}).values()):
               declarations.extend(entry for entry in group if isinstance(entry, str))
+          poetry = project.get("tool", {}).get("poetry", {})
+          declarations.extend(poetry.get("dependencies", {}))
+          declarations.extend(poetry.get("dev-dependencies", {}))
+          for group in poetry.get("group", {}).values():
+              declarations.extend(group.get("dependencies", {}))
           requirements = policy_file("requirements.txt")
           if requirements:
               declarations.extend(read_requirements(requirements, set()))
@@ -404,68 +425,47 @@ jobs:
           if setup:
               parser = configparser.ConfigParser(interpolation=None)
               parser.read(setup, encoding="utf-8")
-              declarations.extend(requirement_lines(parser.get("options", "install_requires", fallback="")))
+              for key in ("install_requires", "setup_requires", "tests_require"):
+                  declarations.extend(requirement_lines(parser.get("options", key, fallback="")))
               if parser.has_section("options.extras_require"):
                   for _, value in parser.items("options.extras_require"):
                       declarations.extend(requirement_lines(value))
-          declared = {name for requirement in declarations if (name := plugin_name(requirement))}
-          locked_packages = []
-          locked_requirements = []
-          lockfile = policy_file("uv.lock") if declared else None
-          if lockfile:
-              lock = tomllib.loads(lockfile.read_text(encoding="utf-8"))
-              locked_packages = [package for package in lock.get("package", []) if package["name"] in declared]
-          locked = {package["name"] for package in locked_packages}
-          if locked:
-              exported = subprocess.check_output([
-                  "uv", "export", "--no-config", "--frozen", "--all-extras", "--all-groups",
-                  "--no-emit-workspace", "--no-annotate", "--no-header",
-              ], cwd=policy, text=True)
-              references = {}
-              for package in locked_packages:
-                  name, source = package["name"], package["source"]
-                  if "path" in source:
-                      path = (policy / source["path"]).resolve()
-                      references[path.as_uri()] = name
-                  if "url" in source:
-                      references[source["url"]] = name
-              for line in requirement_lines(exported):
-                  # uv can export direct wheels as bare URLs instead of named requirements.
-                  reference, *options = line.split(maxsplit=1)
-                  if reference.startswith(("./", "../", "/")):
-                      reference = (policy / unquote(reference)).resolve().as_uri()
-                  if reference in references:
-                      line = " ".join([f"{references[reference]} @ {reference}", *options])
-                  if plugin_name(line) in locked:
-                      locked_requirements.append(line)
-              if locked - {plugin_name(line) for line in locked_requirements}:
-                  raise SystemExit("Cannot export the declared Bandit plugins from the policy lock")
-          unlocked = declared - locked
-          unlocked_requirements = [entry for entry in declarations if plugin_name(entry) in unlocked]
-
-          # Install only plugin wheels. Add their directory directly so Python never processes .pth files.
-          plugins = scratch / "plugins"
-          for name, entries in (("locked", locked_requirements), ("declared", unlocked_requirements)):
-              if not entries:
-                  continue
-              selected = scratch / f"{name}-plugins.txt"
-              selected.write_text("\n".join(entries) + "\n", encoding="utf-8")
-              subprocess.run(["uv", "pip", "install", "--no-config", "--no-build",
-                              "--no-deps", "--python", sys.executable, "--target", str(plugins),
-                              "-r", str(selected)],
-                             cwd=policy, check=True)
-          sys.path.append(str(plugins))
-
-          from bandit.cli.main import main
+          setup_script = policy_file("setup.py")
+          if setup_script:
+              # Inspect literal setuptools declarations without executing repository code.
+              for call in ast.walk(ast.parse(setup_script.read_bytes())):
+                  if not isinstance(call, ast.Call):
+                      continue
+                  name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                  if name != "setup":
+                      continue
+                  for option in call.keywords:
+                      if option.arg in ("install_requires", "setup_requires", "tests_require"):
+                          values = [option.value]
+                      elif option.arg == "extras_require" and isinstance(option.value, ast.Dict):
+                          values = option.value.values
+                      else:
+                          continue
+                      for value in values:
+                          entries = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+                          declarations.extend(entry.value for entry in entries
+                                              if isinstance(entry, ast.Constant) and isinstance(entry.value, str))
+          names = {distribution_name(entry) for entry in declarations}
+          unsupported = sorted(name for name in names if "bandit" in name and name != "bandit")
+          if unsupported:
+              raise SystemExit(f"{plugin_error}. Unsupported dependencies: {', '.join(unsupported)}")
 
           # Explicit --ini keeps Bandit from searching the scanned tree for .bandit.
           ini = policy_file(".bandit")
           config = None
+          options = {}
           if ini:
               parser = configparser.ConfigParser()
               parser.read(ini, encoding="utf-8")
-              if parser.has_option("bandit", "configfile"):
-                  config = policy_file(parser.get("bandit", "configfile"))
+              if parser.has_section("bandit"):
+                  options = dict(parser.items("bandit"))
+              if "configfile" in options:
+                  config = policy_file(options["configfile"])
                   if config is None:
                       raise SystemExit("Bandit configfile is missing from the policy revision")
           else:
@@ -473,6 +473,19 @@ jobs:
               ini.write_text("[bandit]\n", encoding="utf-8")
               if "bandit" in project.get("tool", {}):
                   config = pyproject
+
+          # Resolve the selected profile the same way as the Bandit CLI.
+          config_path = str(config) if config else None
+          try:
+              profile = _get_profile(BanditConfig(config_path), options.get("profile"), config_path)
+          except (ConfigError, ProfileNotFound) as error:
+              raise SystemExit(str(error)) from None
+          selected = set(profile["include"])
+          if options.get("tests"):
+              selected.update(options["tests"].split(","))
+          unknown = sorted(rule for rule in selected if not MANAGER.check_id(rule))
+          if unknown:
+              raise SystemExit(f"{plugin_error}. Unknown enabled test IDs: {', '.join(unknown)}")
 
           sys.argv = ["bandit", "-r", ".", "-x", "./tests,./test,./.venv,./venv,./node_modules", "-ll",
                       "--ini", str(ini)]
