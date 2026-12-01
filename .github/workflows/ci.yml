@@ -101,12 +101,24 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "rust-dir=$rust_dir" >> "$GITHUB_OUTPUT"
           fi
-          locks=$(git ls-files -- 'package-lock.json' 'npm-shrinkwrap.json' 'pnpm-lock.yaml' 'yarn.lock' \
-            'bun.lock*' 'Cargo.lock' 'composer.lock' 'go.mod' 'uv.lock' 'poetry.lock' 'Pipfile.lock' \
-            'requirements*.txt' 'Gemfile.lock' 'mix.lock' 'pubspec.lock' 'gradle.lockfile' \
-            'packages.lock.json' 'conan.lock' 'Package.resolved' 'renv.lock' 'pom.xml' \
-            ':!tests/fixtures/**' ':!test/fixtures/**')
-          if [[ -n "$locks" ]]; then echo "dependencies=true" >> "$GITHUB_OUTPUT"; fi
+          exclude_fixtures=(':!tests/fixtures/**' ':!test/fixtures/**')
+          locks=$(git ls-files -- ':(glob)**/package-lock.json' ':(glob)**/npm-shrinkwrap.json' \
+            ':(glob)**/pnpm-lock.yaml' ':(glob)**/yarn.lock' ':(glob)**/bun.lock*' ':(glob)**/Cargo.lock' \
+            ':(glob)**/composer.lock' ':(glob)**/uv.lock' ':(glob)**/poetry.lock' ':(glob)**/Pipfile.lock' \
+            ':(glob)**/requirements*.txt' ':(glob)**/Gemfile.lock' ':(glob)**/mix.lock' ':(glob)**/pubspec.lock' \
+            ':(glob)**/gradle.lockfile' ':(glob)**/packages.lock.json' ':(glob)**/conan.lock' \
+            ':(glob)**/Package.resolved' ':(glob)**/renv.lock' ':(glob)**/pom.xml' "${exclude_fixtures[@]}")
+          # OSV-Scanner reads go.mod even when the project has no go.sum.
+          go_modules=$(git ls-files -- ':(glob)**/go.mod' "${exclude_fixtures[@]}")
+          if [[ -n "$locks" || -n "$go_modules" ]]; then echo "dependencies=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ -z "$FIXTURE" && -z "$locks" ]]; then
+            manifests=$(git ls-files -- ':(glob)**/package.json' ':(glob)**/pyproject.toml' \
+              ':(glob)**/Cargo.toml' ':(glob)**/go.mod' ':(glob)**/composer.json' "${exclude_fixtures[@]}")
+            go_sums=$(git ls-files -- ':(glob)**/go.sum' "${exclude_fixtures[@]}")
+            if [[ -n "$manifests" && -z "$go_sums" ]]; then
+              echo "::notice::Dependency manifests were found but no lockfiles were detected"
+            fi
+          fi
 
       - name: Scan Git history with gitleaks
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
