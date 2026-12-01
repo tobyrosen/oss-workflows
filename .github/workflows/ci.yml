@@ -6,6 +6,11 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      allow-no-tests:
+        description: Allow pytest exit 5 for projects that intentionally have no tests
+        required: false
+        type: boolean
+        default: false
       self-test-fixture:
         description: Fixture name for the fleet-ci self-test caller
         type: string
@@ -607,24 +612,23 @@ jobs:
 
       - name: Pytest
         id: test
-        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
+        if: ${{ !cancelled() && steps.python-tools.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
-          FIXTURE: ${{ steps.project.outputs.fixture }}
+          ALLOW_NO_TESTS: ${{ inputs.allow-no-tests }}
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
-          files=$(git ls-files -- 'test_*.py' '*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
-            ':!tests/fixtures/**' ':!test/fixtures/**')
-          if [[ -n "$FIXTURE" || -n "$files" || -f pytest.ini || -f .pytest.ini ]] ||
-             { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pytest(\.ini_options)?\]' pyproject.toml; }; then
-            status=0
-            pytest --cov --cov-report=xml || status=$?
-            echo "status=$status" >> "$GITHUB_OUTPUT"
-            if [[ "$status" == 5 ]]; then echo "::error::Pytest collected zero tests"; fi
-            exit "$status"
-          else
-            echo "::notice::No Python tests found"
+          status=0
+          pytest --cov --cov-report=xml || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == 5 ]]; then
+            if [[ "$ALLOW_NO_TESTS" == true ]]; then
+              echo "::notice::Pytest collected zero tests and allow-no-tests is enabled"
+              exit 0
+            fi
+            echo "::error::Pytest collected zero tests"
           fi
+          exit "$status"
 
       - name: Bandit
         if: ${{ !cancelled() && steps.lint.outputs.status != '' }}

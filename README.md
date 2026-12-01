@@ -24,3 +24,9 @@ jobs:
 
 The public workflow always uses the GitHub-hosted `ubuntu-latest` runner.
 v4.3 removes the `runner` input and the `CI_RUNNER` override.
+
+Python projects run pytest discovery on every CI run. For projects that intentionally have zero tests, set
+`with: { allow-no-tests: true }` in the caller. Other pytest failures still block CI.
+
+For the blocking Socket scan on pull requests, scheduled runs, and manual runs, pass
+`SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or use `secrets: inherit`.
