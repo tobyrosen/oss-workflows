@@ -940,7 +940,8 @@ jobs:
             if (( ${#counts[@]} )) && grep -Eq '^[0-9]+$' "${counts[@]}"; then
               if ! grep -Eq '^[1-9][0-9]*$' "${counts[@]}"; then status=1; fi
             elif grep -Eq '^# tests [0-9]+$' "$results/output"; then
-              if ! awk '/^[[:space:]]*# Subtest:/ && ! /\.(c|m)?(js|ts)x?$/ { found=1 } END { exit !found }' "$results/output"; then
+              # Node's file-level summaries are checked above. Other TAP producers may be flat.
+              if ! grep -Eq '^# tests [1-9][0-9]*$' "$results/output"; then
                 status=1
               fi
             elif grep -Eiq '^[[:space:]]*Tests:[[:space:]]+0([[:space:]]+total|$)|^[[:space:]]*0 passing([[:space:]]|$)|^Total:[[:space:]]+0$' "$results/output"; then
