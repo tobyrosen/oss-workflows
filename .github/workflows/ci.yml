@@ -349,8 +349,12 @@ jobs:
           fi
           rm -rf -- "$SCAN_POLICY"
 
+      - name: Explain why Socket is skipped on pull requests
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: echo "::notice::Socket runs on push and schedule because manifest selection and generation require a trusted checkout"
+
       - name: Socket supply-chain scan (blocking when configured)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'push' || github.event_name == 'schedule') }}
         env:
           SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
         run: |
