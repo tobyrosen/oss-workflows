@@ -25,8 +25,8 @@ jobs:
 The public workflow always uses the GitHub-hosted `ubuntu-latest` runner.
 v4.3 removes the `runner` input and the `CI_RUNNER` override.
 
-Python projects run pytest discovery on every CI run. For projects that intentionally have zero tests, set
-`with: { allow-no-tests: true }` in the caller. Other pytest failures still block CI.
+CI runs pytest when it detects Python test files or pytest configuration. If pytest can collect zero tests by design,
+set `with: { allow-no-tests: true }` in the caller to accept exit code 5. Other pytest failures block CI.
 
 Shared CI runs Bandit’s built-in rules only. The Bandit step fails when the policy revision declares a plugin
 provider, enables an unknown test ID, or supplies dependency metadata that CI cannot inspect without executing

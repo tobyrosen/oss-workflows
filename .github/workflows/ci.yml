@@ -68,11 +68,9 @@ jobs:
           if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg ||
                 -f uv.lock || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
              { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; }; then
-            echo "pytest=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
           elif [[ -n "$(git ls-files -- ':(glob)**/test_*.py' ':(glob)**/*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
                   ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
-            echo "pytest=true" >> "$GITHUB_OUTPUT"
             echo "python=true" >> "$GITHUB_OUTPUT"
           elif [[ -n "$(git ls-files -- '*.py' ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
             echo "python=true" >> "$GITHUB_OUTPUT"
@@ -1145,23 +1143,31 @@ jobs:
 
       - name: Pytest
         id: test
-        if: ${{ !cancelled() && steps.python-tools.outcome == 'success' && steps.project.outputs.pytest == 'true' }}
+        if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
           ALLOW_NO_TESTS: ${{ inputs.allow-no-tests }}
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
-          status=0
-          pytest --cov --cov-report=xml || status=$?
-          echo "status=$status" >> "$GITHUB_OUTPUT"
-          if [[ "$status" == 5 ]]; then
-            if [[ "$ALLOW_NO_TESTS" == true ]]; then
-              echo "::notice::Pytest collected zero tests and allow-no-tests is enabled"
-              exit 0
+          files=$(git ls-files -- ':(glob)**/test_*.py' ':(glob)**/*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
+            ':!tests/fixtures/**' ':!test/fixtures/**')
+          if [[ -n "$files" || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
+             { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; } ||
+             { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pytest(\.ini_options)?\]' pyproject.toml; }; then
+            status=0
+            pytest --cov --cov-report=xml || status=$?
+            echo "status=$status" >> "$GITHUB_OUTPUT"
+            if [[ "$status" == 5 ]]; then
+              if [[ "$ALLOW_NO_TESTS" == true ]]; then
+                echo "::notice::Pytest collected zero tests and allow-no-tests is enabled"
+                exit 0
+              fi
+              echo "::error::Pytest collected zero tests"
             fi
-            echo "::error::Pytest collected zero tests"
+            exit "$status"
+          else
+            echo "::notice::No Python tests found"
           fi
-          exit "$status"
 
       - name: Ruff format (advisory)
         id: format
@@ -1276,20 +1282,38 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env: *node-manager
         run: |
+          set -o pipefail
           files=$(git ls-files -- '*.test.*' '*.spec.*' 'test.*' 'test-*' 'test_*' ':(glob)**/test/**/*' ':(glob)**/tests/**/*' \
             ':(glob)**/__tests__/**/*' ':!tests/fixtures/**' ':!test/fixtures/**' | sed -nE '/\.(c|m)?(js|ts)x?$/p')
-          configs=$(git ls-files -- 'vitest.config.*' 'jest.config.*' 'jest.config' '.mocharc*' '.taprc')
           if node -e 'process.exit(typeof require("./package.json").scripts?.test === "string" ? 0 : 1)'; then
-            test_command=("$PACKAGE_MANAGER" run test)
-          elif [[ -n "$files" || -n "$configs" ]] ||
-               node -e 'const pkg = require("./package.json"); process.exit(pkg.jest || pkg.mocha || pkg.tap ? 0 : 1)'; then
-            test_command=(node --test)
+            test_script=$(node -p 'require("./package.json").scripts.test')
+            if [[ "$test_script" == *--passWithNoTests* || "$test_script" == *--if-present* ]]; then
+              echo "::error::The Node test script suppresses missing tests"
+              exit 1
+            fi
+          elif [[ -n "$files" ]]; then
+            echo "::error::Node test files exist but package.json has no test script"
+            exit 1
           else
             echo "::notice::No Node tests found"
             exit 0
           fi
+          log=$(mktemp)
           status=0
-          CI=true FORCE_COLOR=0 "${test_command[@]}" || status=$?
+          CI=true FORCE_COLOR=0 "$PACKAGE_MANAGER" run test 2>&1 | tee "$log" || status=$?
+          if [[ "$status" == 0 && -n "$files" ]]; then
+            if grep -Eq '^# tests [0-9]+$' "$log"; then
+              # Node TAP can count a file as a passing test when filters exclude every test in it.
+              if ! awk '/^[[:space:]]*# Subtest:/ && ! /\.(c|m)?(js|ts)x?$/ { found=1 } END { exit !found }' "$log"; then
+                status=1
+              fi
+            elif ! grep -Eiq '^[[:space:]]*Tests:[[:space:]]+([1-9][0-9]*[[:space:]]*(passed|total)|.*,[[:space:]]*[1-9][0-9]*[[:space:]]+total)|^[[:space:]✔✓]*[1-9][0-9]*[[:space:]]+(passing|passed|pass|tests? passed)([[:space:]]|$)|^Total:[[:space:]]+[1-9][0-9]*$' "$log"; then
+              status=1
+            fi
+            if [[ "$status" != 0 ]]; then
+              echo "::error::Node test command reported no tests or no recognizable positive test count"
+            fi
+          fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
@@ -1332,7 +1356,13 @@ jobs:
 
       - name: Run Go tests
         if: ${{ !cancelled() && steps.go-vet.outcome == 'success' }}
-        run: go test ./...
+        run: |
+          log=$(mktemp)
+          go test -json ./... | tee "$log"
+          if [[ -n "$(git ls-files -- '*_test.go')" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
+            echo "::error::Go test collected zero tests"
+            exit 1
+          fi
 
       - name: Restore checkout before Rust checks
         id: rust-checkout
@@ -1360,7 +1390,15 @@ jobs:
         id: rust-test
         if: ${{ !cancelled() && steps.rust-dependencies.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.rust-dir }}
-        run: cargo test --all-features
+        run: |
+          log=$(mktemp)
+          cargo test --all-features | tee "$log"
+          if { [[ -n "$(git ls-files -- ':(glob)**/tests/**/*.rs')" ]] ||
+               git grep -qE '^[[:space:]]*#\[(test|tokio::test|async_std::test)(\]|[(])' -- '*.rs'; } &&
+             ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then
+            echo "::error::Cargo test ran zero tests"
+            exit 1
+          fi
 
       - name: Run Clippy
         if: ${{ !cancelled() && steps.rust-test.outcome == 'success' }}
@@ -1400,7 +1438,13 @@ jobs:
         run: |
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
-            composer run-script --no-interaction test
+            log=$(mktemp)
+            composer run-script --no-interaction test | tee "$log"
+            if [[ -n "$files" ]] &&
+               ! grep -Eq 'Tests:[[:space:]]+[1-9][0-9]*|OK \([1-9][0-9]* tests?' "$log"; then
+              echo "::error::PHP test script reported no positive test count"
+              exit 1
+            fi
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
-            vendor/bin/phpunit
+            vendor/bin/phpunit --fail-on-empty-test-suite
           fi
