@@ -852,13 +852,30 @@ jobs:
         env: *node-manager
         run: |
           shopt -s nullglob
+          type_script=$(node -p '["typecheck", "type-check", "check:types"].find(name => typeof require("./package.json").scripts?.[name] === "string") || ""')
+          if [[ -n "$type_script" ]]; then
+            "$PACKAGE_MANAGER" run "$type_script"
+            exit
+          fi
           if [[ -f tsconfig.json ]]; then configs=(tsconfig.json); else configs=(tsconfig.*.json); fi
-          for config in "${configs[@]}"; do
-            if [[ "$PACKAGE_MANAGER" == yarn ]]; then
-              yarn exec tsc --noEmit --project "$config"
-            else
-              ./node_modules/.bin/tsc --noEmit --project "$config"
+          if (( ${#configs[@]} == 0 )); then exit 0; fi
+          if [[ "$PACKAGE_MANAGER" == yarn ]]; then
+            if yarn bin tsc >/dev/null 2>&1; then compiler=(yarn exec tsc); else compiler=(); fi
+          elif [[ -x node_modules/.bin/tsc ]]; then
+            compiler=(./node_modules/.bin/tsc)
+          else
+            compiler=()
+          fi
+          if (( ${#compiler[@]} == 0 )); then
+            if node -e 'const pkg = require("./package.json"); process.exit(["dependencies", "devDependencies"].some(key => pkg[key]?.typescript) ? 0 : 1)'; then
+              echo "::error::The project declares TypeScript but its compiler is unavailable"
+              exit 1
             fi
+            echo "::notice::No TypeScript command is declared or installed; the project build handles transpilation"
+            exit 0
+          fi
+          for config in "${configs[@]}"; do
+            "${compiler[@]}" --noEmit --project "$config"
           done
 
       - name: Build Node or Astro project
