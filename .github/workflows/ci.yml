@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       test-count:
-        description: Set to 'unverified' after review to allow Node or PHP test scripts without a readable count
+        description: Set to 'unverified' after review to allow Node or PHP test scripts without a readable count. Reported zero still fails.
         type: string
         default: ""
       self-test-fixture:
@@ -1222,6 +1222,14 @@ jobs:
         env:
           PACKAGE_MANAGER: ${{ steps.node-install.outputs.manager }}
           TEST_COUNT: ${{ inputs.test-count }}
+          TEST_ZERO_PATTERN: &test-zero-pattern |-
+            ^1\.\.0([[:blank:]]+#.*)?[[:space:]]*$
+            ^(#|ℹ)[[:blank:]]+tests[[:blank:]]+0[[:space:]]*$
+            ^[[:blank:]]*Tests:[[:blank:]]*0([[:blank:]]+total|,.*)?[[:space:]]*$
+            ^[[:blank:]]*(INFO[[:blank:]]+)?No tests (executed|found)([!.]|,.*)?[[:space:]]*$
+            ^[[:blank:]]*No test files found([!.]|,.*)?[[:space:]]*$
+            ^[[:blank:]]*0 passing([[:blank:]]+\([^)]*\))?[[:space:]]*$
+            ^[[:blank:]]*OK \(0 tests?,[[:blank:]]+[0-9]+ assertions?\)[[:space:]]*$
         run: |
           files=$(git ls-files -- '*.test.*' '*.spec.*' 'test.*' 'test-*' 'test_*' ':(glob)**/test/**/*' ':(glob)**/tests/**/*' \
             ':(glob)**/__tests__/**/*' ':!tests/fixtures/**' ':!test/fixtures/**' | sed -nE '/\.(c|m)?(js|ts)x?$/p')
@@ -1373,7 +1381,8 @@ jobs:
 
           status=0
           FLEET_CI_NODE=$(command -v node) FLEET_CI_NODE_RESULTS="$results" \
-            PATH="$results:$PATH" CI=true FORCE_COLOR=0 "${test_command[@]}" || status=$?
+            PATH="$results:$PATH" CI=true FORCE_COLOR=0 "${test_command[@]}" 2>&1 |
+            tee "$results/console.log" || status=$?
           if [[ "$status" == 0 ]]; then
             count=$(node - "$results" <<'JS'
           const { readdirSync, readFileSync } = require('node:fs');
@@ -1399,7 +1408,9 @@ jobs:
           if (total !== null) console.log(total);
           JS
             )
-            if [[ "$count" == 0 ]]; then
+            # Check both streams for explicit zero summaries, including ANSI-colored output.
+            if [[ "$count" == 0 ]] || LC_ALL=C sed -E $'s|\033\\[[0-?]*[ -/]*[@-~]||g' "$results/console.log" |
+              LC_ALL=C grep -Ei -- "$TEST_ZERO_PATTERN" >/dev/null; then
               echo "::error::Node test command reported zero tests"
               status=1
             elif [[ -z "$count" && "$TEST_COUNT" != unverified ]]; then
@@ -1574,6 +1585,7 @@ jobs:
         if: ${{ !cancelled() && steps.php-build.outcome == 'success' }}
         env:
           TEST_COUNT: ${{ inputs.test-count }}
+          TEST_ZERO_PATTERN: *test-zero-pattern
         run: |
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
           results=$(mktemp -d "$RUNNER_TEMP/fleet-ci-php-tests.XXXXXX")
@@ -1596,7 +1608,7 @@ jobs:
           else
             exit 0
           fi
-          "${test_command[@]}"
+          "${test_command[@]}" 2>&1 | tee "$results/console.log"
           count=
           if [[ -f "$report" ]]; then
             # shellcheck disable=SC2016
@@ -1608,7 +1620,8 @@ jobs:
               echo $xpath->evaluate("count(//testcase[not(skipped)])");
             ' "$report")
           fi
-          if [[ "$count" == 0 ]]; then
+          if [[ "$count" == 0 ]] || LC_ALL=C sed -E $'s|\033\\[[0-?]*[ -/]*[@-~]||g' "$results/console.log" |
+            LC_ALL=C grep -Ei -- "$TEST_ZERO_PATTERN" >/dev/null; then
             echo "::error::PHP test command reported zero tests"
             exit 1
           elif [[ -z "$count" && "$TEST_COUNT" != unverified ]]; then

@@ -32,8 +32,9 @@ Shared CI runs Bandit's built-in rules only. Bandit plugins are unsupported. A p
 another distribution with `bandit` in its name or enables an unknown Bandit test ID fails the Bandit step.
 Pull requests use the base revision's policy.
 
-Node and PHP checks require a positive test count from a supported runner. For a reviewed silent
-test script, set `with: { test-count: unverified }` in the caller. A reported count of zero still fails.
+Node and PHP checks require a positive test count from a supported runner. For a reviewed custom runner
+that succeeds without a readable count, set `with: { test-count: unverified }` in the caller. A structured
+count of zero or recognized zero-test output on stdout or stderr still fails.
 
 For the blocking Socket scan on pushes and scheduled runs, pass
 `SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or use `secrets: inherit`.
