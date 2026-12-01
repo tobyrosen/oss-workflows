@@ -327,9 +327,61 @@ jobs:
           enable-cache: false
 
       - name: Bandit
-        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && steps.project.outputs.python == 'true' }}
+        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && steps.project.outputs.python == 'true' && (github.event_name != 'pull_request' || steps.project.outputs.fixture != '' || steps.scan-policy.outcome == 'success') }}
         working-directory: ${{ steps.project.outputs.directory }}
-        run: uvx --no-config --python 3.12 bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
+        run: |
+          policy=$PWD
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -z "$FIXTURE" ]]; then
+            policy="$SCAN_POLICY/base"
+          fi
+          scratch=$(mktemp -d "$RUNNER_TEMP/fleet-ci-bandit.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          uv run --no-config --no-project --python 3.12 --with bandit python -I - "$policy" "$scratch" <<'PY'
+          import configparser
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          from bandit.cli.main import main
+
+          policy, scratch = map(Path, sys.argv[1:])
+
+          def policy_file(name):
+              path = policy / name
+              if not path.exists() and not path.is_symlink():
+                  return None
+              if not path.is_file() or not path.resolve().is_relative_to(policy.resolve()):
+                  raise SystemExit(f"Bandit policy must be a regular file within its revision: {name}")
+              return path
+
+          # Explicit --ini keeps Bandit from searching the scanned tree for .bandit.
+          ini = policy_file(".bandit")
+          config = None
+          if ini:
+              parser = configparser.ConfigParser()
+              parser.read(ini, encoding="utf-8")
+              if parser.has_option("bandit", "configfile"):
+                  config = policy_file(parser.get("bandit", "configfile"))
+                  if config is None:
+                      raise SystemExit("Bandit configfile is missing from the policy revision")
+          else:
+              ini = scratch / ".bandit"
+              ini.write_text("[bandit]\n", encoding="utf-8")
+              pyproject = policy_file("pyproject.toml")
+              if pyproject:
+                  with pyproject.open("rb") as stream:
+                      if "bandit" in tomllib.load(stream).get("tool", {}):
+                          config = pyproject
+
+          sys.argv = ["bandit", "-r", ".", "-x", "./tests,./test,./.venv,./venv,./node_modules", "-ll",
+                      "--ini", str(ini)]
+          if config:
+              sys.argv += ["--configfile", str(config)]
+          main()
+          PY
 
       - name: Snapshot Python lock for dependency audit
         id: python-audit-lock
