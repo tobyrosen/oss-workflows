@@ -181,9 +181,26 @@ jobs:
           tar -xzf "$download/$archive" -C "$download" gitleaks
           args=(--no-banner --redact --exit-code 1)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+            validation=()
+            for file in .gitleaks.toml .gitleaksignore; do
+              if [[ -e "$file" || -L "$file" ]]; then
+                if [[ ! -f "$file" || "$(realpath -- "$file")" != "$PWD/"* ]]; then
+                  echo "::error::Proposed gitleaks policy must resolve to a regular file in the checkout"
+                  exit 1
+                fi
+                case "$file" in
+                  .gitleaks.toml) validation+=(--config "$PWD/$file") ;;
+                  .gitleaksignore) validation+=(--gitleaks-ignore-path "$PWD/$file") ;;
+                esac
+              fi
+            done
+            if (( ${#validation[@]} )); then
+              mkdir "$download/empty"
+              "$download/gitleaks" dir "${args[@]}" "${validation[@]}" "$download/empty"
+            fi
             # Resolve config, fingerprints and diff attributes with the base worktree's own index.
             cd "$SCAN_POLICY/base"
-            unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
             log_flags="--full-history --no-ext-diff --no-textconv"
             "$download/gitleaks" git "${args[@]}" --log-opts="$log_flags --all $GITHUB_SHA" .
             # Honor historical inline allowances in the full scan, then forbid new ones in PR commits.
@@ -210,73 +227,92 @@ jobs:
             echo "::error::Cannot read the policy revision for OSV-Scanner"
             exit 1
           fi
-          # The Docker action can read a temporary config inside the mounted workspace.
-          config=$(mktemp .fleet-ci-osv.XXXXXX)
-          echo "path=$config" >> "$GITHUB_OUTPUT"
-          python3 -I - "$revision" "$config" <<'PY'
+          # The Docker action can read temporary configs inside the mounted workspace.
+          config_dir=$(mktemp -d .fleet-ci-osv.XXXXXX)
+          echo "directory=$config_dir" >> "$GITHUB_OUTPUT"
+          python3 -I - "$revision" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$config_dir" >> "$GITHUB_OUTPUT" <<'PY'
           import subprocess
           import sys
           from collections import deque
+          from pathlib import Path
 
-          revision, output = sys.argv[1:]
-          revision = revision.encode()
-          pending = deque([b"osv-scanner.toml"])
-          path = []
-          links = 0
+          def resolve_config(revision):
+              revision = revision.encode()
+              pending = deque([b"osv-scanner.toml"])
+              path = []
+              links = 0
 
-          while pending:
-              part = pending.popleft()
-              if part == b".":
-                  continue
-              if part == b"..":
-                  if not path:
-                  sys.exit("OSV-Scanner config link escapes its policy revision")
-                  path.pop()
-                  continue
-              entry = b"/".join([*path, part])
-              record = subprocess.check_output([
-                  b"git", b"--literal-pathspecs", b"ls-tree", b"-z", b"--full-tree", revision, b"--", entry,
-              ])
-              if not record:
-                  if not links:
-                      break  # An absent root config leaves the temporary file empty.
-                  sys.exit("OSV-Scanner config link has a missing target in its policy revision")
-              mode = record.split(b" ", 1)[0]
-              blob = revision + b":" + entry
-              if mode == b"120000":
-                  links += 1
-                  target = subprocess.check_output([b"git", b"show", blob])
-                  if not target or target.startswith(b"/") or b"\0" in target or links > 40:
+              while pending:
+                  part = pending.popleft()
+                  if part == b".":
+                      continue
+                  if part == b"..":
+                      if not path:
+                          sys.exit("OSV-Scanner config link escapes its policy revision")
+                      path.pop()
+                      continue
+                  entry = b"/".join([*path, part])
+                  record = subprocess.check_output([
+                      b"git", b"--literal-pathspecs", b"ls-tree", b"-z", b"--full-tree", revision, b"--", entry,
+                  ])
+                  if not record:
+                      if not links:
+                          return b""  # An absent root config supplies an empty policy.
+                      sys.exit("OSV-Scanner config link has a missing target in its policy revision")
+                  mode = record.split(b" ", 1)[0]
+                  blob = revision + b":" + entry
+                  if mode == b"120000":
+                      links += 1
+                      target = subprocess.check_output([b"git", b"show", blob])
+                      if not target or target.startswith(b"/") or b"\0" in target or links > 40:
+                          sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
+                      pending.extendleft(reversed([part or b"." for part in target.split(b"/")]))
+                  elif mode == b"040000" and pending:
+                      path.append(part)
+                  elif mode in (b"100644", b"100755") and not pending:
+                      return subprocess.check_output([b"git", b"show", blob])
+                  else:
                       sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
-                  pending.extendleft(reversed([part or b"." for part in target.split(b"/")]))
-              elif mode == b"040000" and pending:
-                  path.append(part)
-              elif mode in (b"100644", b"100755") and not pending:
-                  with open(output, "wb") as config:
-                      subprocess.run([b"git", b"show", blob], stdout=config, check=True)
-                  break
-              else:
-                  sys.exit("OSV-Scanner config must resolve to a regular file in its policy revision")
-          else:
               sys.exit("OSV-Scanner config link resolves to a directory in its policy revision")
+
+          revision, proposed_revision, event, directory = sys.argv[1:]
+          directory = Path(directory)
+          policy = resolve_config(revision)
+          (directory / "base.toml").write_bytes(policy)
+          if event == "pull_request":
+              proposed = resolve_config(proposed_revision)
+              if proposed != policy:
+                  (directory / "proposed.toml").write_bytes(proposed)
+                  (directory / "empty").mkdir()
+                  print("validate=true")
           PY
 
       - name: Scan dependencies with OSV-Scanner
         if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
-        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        uses: &osv-scanner google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
           scan-args: |-
             --recursive
             --allow-no-lockfiles
             --no-ignore
-            --config /github/workspace/${{ steps.osv-config.outputs.path }}
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/base.toml
             ./
 
-      - name: Remove temporary OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' }}
+      - name: Validate proposed OSV-Scanner config
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.osv-config.outputs.validate == 'true' }}
+        uses: *osv-scanner
+        with:
+          scan-args: |-
+            --offline
+            --allow-no-lockfiles
+            --config /github/workspace/${{ steps.osv-config.outputs.directory }}/proposed.toml
+            ./${{ steps.osv-config.outputs.directory }}/empty
+
+      - name: Remove temporary OSV-Scanner configs
+        if: ${{ !cancelled() && steps.osv-config.outputs.directory != '' }}
         env:
-          OSV_CONFIG: ${{ steps.osv-config.outputs.path }}
-        run: rm -f -- "$OSV_CONFIG"
+          OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
+        run: rm -rf -- "$OSV_CONFIG_DIR"
 
       - name: Set up uv
         id: uv-setup
@@ -290,6 +326,7 @@ jobs:
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
+          semgrep=(uvx --no-config --python 3.12 semgrep@1.172.0 scan --metrics=off)
           rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
           policy_root=$PWD
           flags=()
@@ -302,49 +339,75 @@ jobs:
             find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
             include_dir=$(mktemp -d "$SCAN_POLICY/semgrep-includes.XXXXXX")
             ignore_name=.${include_dir##*/}
-            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" <<'PY'
+            validation="$SCAN_POLICY/semgrep-policy-check"
+            mkdir "$validation"
+            python3 -I - "$policy_root" "$source" "$include_dir" "$ignore_name" "$PWD" "$validation" <<'PY'
           import os
           import re
           import sys
           from pathlib import Path
 
-          base, source, fragments = (Path(directory).resolve() for directory in sys.argv[1:4])
-          ignore_name = sys.argv[4]
           # Match Parse_gitignore.ml in the pinned release, including compact :includePATH.
           include = re.compile(rb"[ \t]*:include[ \t]*([^ \t]*)[ \t]*")
           line_end = re.compile(rb"( *\r?\n)")
 
-          def read_policy(path):
-              resolved = Path(os.fsdecode(os.path.realpath(path)))
-              if base in resolved.parents and os.path.isfile(path):
-                  return resolved.read_bytes()
-              return None
+          def project_ignores(base, source, fragments, ignore_name, validate=False):
+              base, source = base.resolve(), source.resolve()
+              fragments.mkdir()
 
-          fragment_count = 0
-          for ignore in base.rglob(".semgrepignore"):
-              parent = source / ignore.parent.relative_to(base)
-              if not parent.is_dir():
-                  continue
-              policy = read_policy(ignore)
-              if policy is None:
-                  continue
-              parts = line_end.split(policy)
-              for index in range(0, len(parts), 2):
-                  match = include.fullmatch(parts[index])
-                  if not match or not match[1] or b"\0" in match[1]:
+              def read_policy(path):
+                  resolved = Path(os.fsdecode(os.path.realpath(path)))
+                  if base in resolved.parents and os.path.isfile(path):
+                      return resolved.read_bytes()
+                  return None
+
+              fragment_count = 0
+              for ignore in base.rglob(".semgrepignore"):
+                  parent = source / ignore.parent.relative_to(base)
+                  if validate:
+                      parent.mkdir(parents=True, exist_ok=True)
+                  elif not parent.is_dir():
                       continue
-                  content = read_policy(os.path.join(os.fsencode(ignore.parent), match[1]))
-                  if content is None:
-                      parts[index] = b""
+                  policy = read_policy(ignore)
+                  if policy is None:
                       continue
-                  fragment = fragments / str(fragment_count)
-                  fragment_count += 1
-                  fragment.write_bytes(content)
-                  # Includes are only expanded once. Keep included bytes and the original scope.
-                  parts[index] = b":include " + os.fsencode(os.path.relpath(fragment, parent))
-              with (parent / ignore_name).open("xb") as target:
-                  target.write(b"".join(parts))
+                  parts = line_end.split(policy)
+                  for index in range(0, len(parts), 2):
+                      match = include.fullmatch(parts[index])
+                      if not match or not match[1] or b"\0" in match[1]:
+                          continue
+                      content = read_policy(os.path.join(os.fsencode(ignore.parent), match[1]))
+                      if content is None:
+                          parts[index] = b""
+                          continue
+                      fragment = fragments / str(fragment_count)
+                      fragment_count += 1
+                      fragment.write_bytes(content)
+                      # Includes are only expanded once. Keep included bytes and the original scope.
+                      parts[index] = b":include " + os.fsencode(os.path.relpath(fragment, parent))
+                  with (parent / ignore_name).open("xb") as target:
+                      target.write(b"".join(parts))
+                  if validate:
+                      (parent / "policy-check.py").touch()
+
+          base, source, fragments, ignore_name, proposed, validation = sys.argv[1:]
+          project_ignores(Path(base), Path(source), Path(fragments) / "base", ignore_name)
+          project_ignores(Path(proposed), Path(validation), Path(fragments) / "proposed",
+                          ignore_name, validate=True)
           PY
+            proposed_rules=()
+            for directory in .semgrep semgrep-rules .semgrep-rules; do
+              if [[ -d "$PWD/$directory" ]]; then proposed_rules+=(--config "$PWD/$directory"); fi
+            done
+            (
+              cd "$validation"
+              if (( ${#proposed_rules[@]} )); then
+                "${semgrep[@]}" --validate --strict "${proposed_rules[@]}"
+              fi
+              if [[ -n "$(find . -name "$ignore_name" -print -quit)" ]]; then
+                "${semgrep[@]}" --x-ls --strict --no-git-ignore --x-semgrepignore-filename "$ignore_name" . > /dev/null
+              fi
+            )
             flags+=(--no-git-ignore --disable-nosem --x-semgrepignore-filename "$ignore_name")
             cd "$source"
           fi
@@ -352,7 +415,7 @@ jobs:
             if [[ -d "$policy_root/$directory" ]]; then rules+=(--config "$policy_root/$directory"); fi
           done
           # The security scanner has its own runtime and scans all project types.
-          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" "${flags[@]}" \
+          "${semgrep[@]}" --error --strict "${rules[@]}" "${flags[@]}" \
             --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
             --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
             --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
