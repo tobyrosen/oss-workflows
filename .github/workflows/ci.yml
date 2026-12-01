@@ -1028,7 +1028,12 @@ jobs:
         env: *node-manager
         run: |
           case "$PACKAGE_MANAGER" in
-            npm) npm audit --audit-level=high ;;
+            npm)
+              if [[ ! -f package-lock.json && ! -f npm-shrinkwrap.json ]]; then
+                npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit
+              fi
+              npm audit --audit-level=high --package-lock=true --ignore-scripts
+              ;;
             pnpm) pnpm audit --audit-level=high ;;
             bun) bun audit --audit-level=high ;;
             yarn) echo "Yarn lockfiles are audited by OSV-Scanner" ;;
