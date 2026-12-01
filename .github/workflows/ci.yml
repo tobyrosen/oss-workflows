@@ -331,6 +331,21 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         run: uvx --no-config --python 3.12 bandit -r . -x ./tests,./test,./.venv,./venv,./node_modules -ll
 
+      - name: Snapshot Python lock for dependency audit
+        id: python-audit-lock
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.python == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        run: |
+          source=uv.lock
+          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then source=uv.fixture.lock; fi
+          if [[ -f "$source" ]]; then
+            lock=$(mktemp "$RUNNER_TEMP/fleet-ci-uv-lock.XXXXXX")
+            cp -- "$source" "$lock"
+            echo "path=$lock" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Semgrep baseline and repository rules
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         env:
@@ -850,13 +865,14 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env:
           FIXTURE: ${{ steps.project.outputs.fixture }}
+          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
         run: |
           audit_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-audit.XXXXXX")
           log="$audit_dir/audit.log"
           trap 'rm -rf -- "$audit_dir"' EXIT
           # Audit universal lock entries too, including versions for other markers and groups.
           uv run --no-config --no-project --python .venv/bin/python --with 'tomli; python_version < "3.11"' \
-            python -I - "$audit_dir" <<'PY'
+            python -I - "$audit_dir" "$AUDIT_LOCK" <<'PY'
           import json
           import subprocess
           import sys
@@ -868,9 +884,8 @@ jobs:
               import tomli as tomllib
 
           packages = set()
-          lock = Path("uv.lock")
-          if lock.is_file():
-              with lock.open("rb") as file:
+          if sys.argv[2]:
+              with Path(sys.argv[2]).open("rb") as file:
                   for package in tomllib.load(file).get("package", []):
                       if any(package["source"].get(kind) == "." for kind in ("editable", "virtual", "directory")):
                           continue
@@ -907,6 +922,12 @@ jobs:
             echo "known-finding=true" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
+
+      - name: Remove temporary Python audit lock
+        if: ${{ always() && steps.python-audit-lock.outputs.path != '' }}
+        env:
+          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
+        run: rm -f -- "$AUDIT_LOCK"
 
       - name: Install Python checks
         id: python-tools
