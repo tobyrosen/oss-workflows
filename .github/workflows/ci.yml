@@ -10,6 +10,9 @@ on:
         description: Fixture name for the fleet-ci self-test caller
         type: string
         default: ""
+    secrets:
+      SOCKET_SECURITY_API_KEY:
+        required: false
     outputs:
       python-lint:
         value: ${{ jobs.ci.outputs.python-lint }}
@@ -314,6 +317,32 @@ jobs:
             git worktree remove --force "$SCAN_POLICY/base"
           fi
           rm -rf -- "$SCAN_POLICY"
+
+      - name: Socket supply-chain scan (blocking when configured)
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        env:
+          SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          if [[ -z "$SOCKET_CLI_API_TOKEN" ]]; then
+            echo "Socket scan skipped because no API key was provided by the caller"
+            exit 0
+          fi
+          socket_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-socket.XXXXXX")
+          trap 'rm -rf -- "$socket_dir"' EXIT
+          (
+            unset SOCKET_CLI_API_TOKEN
+            cd "$socket_dir"
+            npm install --global --ignore-scripts --prefix "$socket_dir" socket@1.1.147
+          )
+          XDG_CONFIG_HOME="$socket_dir/config" XDG_CACHE_HOME="$socket_dir/cache" \
+            "$socket_dir/bin/socket" scan create \
+              --org=demo-i61vr \
+              --report \
+              --report-level=error \
+              --no-interactive \
+              --repo="${GITHUB_REPOSITORY#*/}" \
+              --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+              .
 
       - name: Check commit messages for session links
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
