@@ -913,6 +913,7 @@ jobs:
                           print(f"{name}=={versions[index]}", file=file)
           PY
           status=0
+          shopt -s nullglob
           for requirements in "$audit_dir"/*.txt; do
             uvx --no-config --python .venv/bin/python pip-audit --strict --disable-pip --no-deps \
               --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
