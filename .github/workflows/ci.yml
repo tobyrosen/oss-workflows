@@ -1077,16 +1077,22 @@ jobs:
           trap 'rm -rf -- "$results"' EXIT
           # Add a second reporter for node --test while preserving the caller's reporter and destination.
           cat > "$results/count.cjs" <<'JS'
+          const { resolve } = require('node:path');
           module.exports = async function* (events) {
             let fileTests = null;
             let total = null;
+            let fileWrappers = 0;
             for await (const { type, data } of events) {
+              if (type === 'test:pass' && data.file && data.nesting === 0 &&
+                  resolve(data.name) === resolve(data.file)) fileWrappers++;
               if (type !== 'test:summary') continue;
               if (data.file) fileTests = (fileTests ?? 0) + data.counts.tests;
               else total = data.counts.tests;
             }
-            // The aggregate can count an empty test file as one passing test.
-            if (fileTests !== null || total !== null) yield (fileTests ?? total) + '\n';
+            // A file with no registered tests can emit only a synthetic passing file wrapper.
+            if (fileTests !== null || total !== null) {
+              yield (fileTests ?? Math.max(0, total - fileWrappers)) + '\n';
+            }
           };
           JS
           cat > "$results/node" <<'BASH'
