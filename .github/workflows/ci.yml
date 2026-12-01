@@ -723,8 +723,91 @@ jobs:
           if [[ -f "$source" ]]; then
             lock=$(mktemp "$RUNNER_TEMP/fleet-ci-uv-lock.XXXXXX")
             cp -- "$source" "$lock"
+            checksum=$(sha256sum "$lock")
             echo "path=$lock" >> "$GITHUB_OUTPUT"
+            echo "sha=${checksum%% *}" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Audit Python dependencies
+        id: python-audit
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-audit-lock.outcome == 'success' && steps.python-audit-lock.outputs.path != '' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
+          AUDIT_LOCK_SHA: ${{ steps.python-audit-lock.outputs.sha }}
+          AUDIT_PYTHON: "3.12"
+        run: &audit-python |
+          if [[ -n "$AUDIT_LOCK" ]]; then
+            checksum=$(sha256sum "$AUDIT_LOCK")
+            if [[ "${checksum%% *}" != "$AUDIT_LOCK_SHA" ]]; then
+              echo "::error::The Python audit lock snapshot changed"
+              exit 1
+            fi
+          fi
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-audit.XXXXXX")
+          log="$audit_dir/audit.log"
+          trap 'rm -rf -- "$audit_dir"' EXIT
+          # Audit universal lock entries too, including versions for other markers and groups.
+          uv run --no-config --no-project --python "$AUDIT_PYTHON" --with 'tomli; python_version < "3.11"' \
+            python -I - "$audit_dir" "$AUDIT_LOCK" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              import tomli as tomllib
+
+          packages = set()
+          if sys.argv[2]:
+              with Path(sys.argv[2]).open("rb") as file:
+                  for package in tomllib.load(file).get("package", []):
+                      if any(kind in package["source"] for kind in ("editable", "virtual", "directory")):
+                          continue
+                      packages.add((package["name"], package["version"]))
+
+          else:
+              installed = json.loads(subprocess.check_output([
+                  "uv", "pip", "list", "--no-config", "--python", ".venv/bin/python", "--format", "json",
+              ]))
+              for package in installed:
+                  location = package.get("editable_project_location")
+                  if location and Path(location).resolve() == Path.cwd():
+                      continue
+                  packages.add((package["name"], package["version"]))
+
+          # Pip-audit accepts only one pin per name in each audit.
+          versions_by_name = {}
+          for name, version in sorted(packages):
+              versions_by_name.setdefault(name, []).append(version)
+          audit_dir = Path(sys.argv[1])
+          batches = max(map(len, versions_by_name.values()), default=1)
+          for index in range(batches):
+              with (audit_dir / f"{index}.txt").open("w", encoding="utf-8") as file:
+                  for name, versions in versions_by_name.items():
+                      if index < len(versions):
+                          print(f"{name}=={versions[index]}", file=file)
+          PY
+          status=0
+          shopt -s nullglob
+          for requirements in "$audit_dir"/*.txt; do
+            uvx --no-config --python "$AUDIT_PYTHON" pip-audit --strict --disable-pip --no-deps \
+              --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
+          done
+          if [[ "$FIXTURE" == python-audit-vulnerable && "$status" == 1 ]] &&
+             grep -Eq '^h11[[:space:]]+0\.14\.0[[:space:]]+(GHSA-vqfr-h8mv-ghfj|PYSEC-2026-348|CVE-2025-43859)[[:space:]]' "$log"; then
+            echo "known-finding=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Remove temporary Python audit lock
+        if: ${{ always() && steps.python-audit-lock.outputs.path != '' }}
+        env:
+          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
+        run: rm -f -- "$AUDIT_LOCK"
 
       - name: Semgrep baseline and repository rules
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
@@ -1044,7 +1127,7 @@ jobs:
 
       - name: Install project dependencies
         id: python-install
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-checkout.outcome == 'success' && steps.python-audit-lock.outcome == 'success' && steps.python-audit.outcome != 'failure' }}
         working-directory: ${{ steps.project.outputs.directory }}
         run: |
           if [[ -f uv.lock ]]; then
@@ -1062,80 +1145,19 @@ jobs:
             fi
           fi
 
-      - name: Audit Python dependencies
-        id: python-audit
-        if: ${{ !cancelled() && steps.python-install.outcome == 'success' }}
+      - name: Audit installed Python dependencies without a lock
+        id: python-audit-installed
+        if: ${{ !cancelled() && steps.python-install.outcome == 'success' && steps.python-audit-lock.outputs.path == '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
-          FIXTURE: ${{ steps.project.outputs.fixture }}
-          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
-        run: |
-          audit_dir=$(mktemp -d "$RUNNER_TEMP/fleet-ci-audit.XXXXXX")
-          log="$audit_dir/audit.log"
-          trap 'rm -rf -- "$audit_dir"' EXIT
-          # Audit universal lock entries too, including versions for other markers and groups.
-          uv run --no-config --no-project --python .venv/bin/python --with 'tomli; python_version < "3.11"' \
-            python -I - "$audit_dir" "$AUDIT_LOCK" <<'PY'
-          import json
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          try:
-              import tomllib
-          except ModuleNotFoundError:
-              import tomli as tomllib
-
-          packages = set()
-          if sys.argv[2]:
-              with Path(sys.argv[2]).open("rb") as file:
-                  for package in tomllib.load(file).get("package", []):
-                      if any(package["source"].get(kind) == "." for kind in ("editable", "virtual", "directory")):
-                          continue
-                      packages.add((package["name"], package["version"]))
-
-          installed = json.loads(subprocess.check_output([
-              "uv", "pip", "list", "--no-config", "--python", ".venv/bin/python", "--format", "json",
-          ]))
-          for package in installed:
-              location = package.get("editable_project_location")
-              if location and Path(location).resolve() == Path.cwd():
-                  continue
-              packages.add((package["name"], package["version"]))
-
-          # Pip-audit accepts only one pin per name in each audit.
-          versions_by_name = {}
-          for name, version in sorted(packages):
-              versions_by_name.setdefault(name, []).append(version)
-          audit_dir = Path(sys.argv[1])
-          batches = max(map(len, versions_by_name.values()), default=1)
-          for index in range(batches):
-              with (audit_dir / f"{index}.txt").open("w", encoding="utf-8") as file:
-                  for name, versions in versions_by_name.items():
-                      if index < len(versions):
-                          print(f"{name}=={versions[index]}", file=file)
-          PY
-          status=0
-          shopt -s nullglob
-          for requirements in "$audit_dir"/*.txt; do
-            uvx --no-config --python .venv/bin/python pip-audit --strict --disable-pip --no-deps \
-              --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
-          done
-          if [[ "$FIXTURE" == python-audit-vulnerable && "$status" == 1 ]] &&
-             grep -Eq '^h11[[:space:]]+0\.14\.0[[:space:]]+(GHSA-vqfr-h8mv-ghfj|PYSEC-2026-348|CVE-2025-43859)[[:space:]]' "$log"; then
-            echo "known-finding=true" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-
-      - name: Remove temporary Python audit lock
-        if: ${{ always() && steps.python-audit-lock.outputs.path != '' }}
-        env:
-          AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
-        run: rm -f -- "$AUDIT_LOCK"
+          FIXTURE: ""
+          AUDIT_LOCK: ""
+          AUDIT_PYTHON: .venv/bin/python
+        run: *audit-python
 
       - name: Install Python checks
         id: python-tools
-        if: ${{ !cancelled() && steps.python-audit.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.python-install.outcome == 'success' && steps.python-audit-installed.outcome != 'failure' }}
         working-directory: ${{ steps.project.outputs.directory }}
         run: |
           tools=(ruff pytest pytest-cov)
