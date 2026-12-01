@@ -573,13 +573,27 @@ jobs:
                   # Pre-commit filters relative proposal filenames and runs the reviewed local
                   # executable or script with the proposed checkout as its working directory.
                   entry = shlex.split(hook["entry"])
-                  command = [use_base_file(word) for word in entry]
-                  if command != entry:
-                      hook["entry"] = shlex.join(command)
-                  elif len(entry) == 1 and hook.get("args"):
-                      interpreter = Path(entry[0]).name
-                      if interpreter in ("bash", "sh", "zsh", "python", "python3", "node", "ruby", "php", "perl"):
-                          hook["args"][0] = use_base_file(hook["args"][0])
+                  executable = use_base_file(entry[0])
+                  if executable != entry[0]:
+                      entry[0] = executable
+                      hook["entry"] = shlex.join(entry)
+                      continue
+                  interpreter = Path(entry[0]).name
+                  if interpreter not in ("bash", "sh", "zsh", "python", "python3", "node", "ruby", "php", "perl"):
+                      continue
+                  arguments = hook.get("args", [])
+                  for position, word in enumerate([*entry[1:], *arguments], start=1):
+                      if word in ("-c", "-e", "-m", "--eval", "--print"):
+                          break
+                      if word.startswith("-"):
+                          continue
+                      if position < len(entry):
+                          entry[position] = use_base_file(word)
+                          hook["entry"] = shlex.join(entry)
+                      else:
+                          arguments[position - len(entry)] = use_base_file(word)
+                      # Keep file operands after the implementation pointed at the proposal.
+                      break
 
           destination.write_text(yaml.safe_dump(policy), encoding="utf-8")
           PY
