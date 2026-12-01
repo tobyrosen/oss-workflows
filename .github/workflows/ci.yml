@@ -290,17 +290,38 @@ jobs:
             git checkout-index --all --prefix="$source/"
             # Use tracked source without Git's untracked-file exclusions or proposed Semgrep policy.
             find "$source" \( -type l -o \( -type f -name .semgrepignore \) \) -delete
-            find "$policy_root" -type f -name .semgrepignore -print0 > "$SCAN_POLICY/semgrep-ignores"
-            while IFS= read -r -d '' ignore; do
-              target="$source/${ignore#"$policy_root"/}"
-              if [[ -d "${target%/*}" ]]; then
-                if [[ -d "$target" ]]; then
-                  echo "::error::The proposed source replaces a base .semgrepignore with a directory"
-                  exit 1
-                fi
-                cp -- "$ignore" "$target"
-              fi
-            done < "$SCAN_POLICY/semgrep-ignores"
+            python3 -I - "$policy_root" "$source" <<'PY'
+          import sys
+          from pathlib import Path
+
+          base, source = (Path(directory).resolve() for directory in sys.argv[1:])
+
+          def policy_file(path):
+              resolved = path.resolve(strict=True)
+              if base not in resolved.parents or not resolved.is_file():
+                  sys.exit("Semgrep policy must resolve to a regular file in the base checkout")
+              return resolved
+
+          for ignore in base.rglob(".semgrepignore"):
+              if ignore.is_dir() and not ignore.is_symlink():
+                  continue
+              target = source / ignore.relative_to(base)
+              if not target.parent.is_dir():
+                  continue
+              if target.is_dir():
+                  sys.exit("The proposed source replaces a base .semgrepignore with a directory")
+              lines = policy_file(ignore).read_text(encoding="utf-8").splitlines(keepends=True)
+              for index, line in enumerate(lines):
+                  directive = line.strip().split(maxsplit=1)
+                  if directive and directive[0] == ":include":
+                      if len(directive) != 2:
+                          sys.exit("Semgrep policy :include requires a file")
+                      # Keep the pattern scope of the copied ignore file and resolve the
+                      # include from the trusted checkout.
+                      included = policy_file(ignore.parent / directive[1])
+                      lines[index] = f":include {included}\n"
+              target.write_text("".join(lines), encoding="utf-8")
+          PY
             flags+=(--no-git-ignore --disable-nosem)
             cd "$source"
           fi
