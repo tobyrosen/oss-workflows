@@ -667,12 +667,12 @@ jobs:
           OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
         run: rm -rf -- "$OSV_CONFIG_DIR"
 
-      - name: Explain why Socket is skipped on pull requests
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        run: echo "::notice::Socket runs on push and schedule because manifest selection and generation require a trusted checkout"
-
       - name: Socket supply-chain scan (blocking when configured)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && (github.event_name == 'push' || github.event_name == 'schedule') }}
+        # GitHub withholds the API key from fork pull requests.
+        if: >-
+          ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' &&
+              (github.event_name == 'push' || github.event_name == 'schedule' ||
+               (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
         env:
           SOCKET_CLI_API_TOKEN: ${{ secrets.SOCKET_SECURITY_API_KEY }}
         run: |
