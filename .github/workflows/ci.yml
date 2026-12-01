@@ -100,8 +100,16 @@ jobs:
           echo "fixture=$FIXTURE" >> "$GITHUB_OUTPUT"
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
           cd "$directory"
-          if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg || -f uv.lock ]] ||
-             [[ -n "$(git ls-files -- '*.py' ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
+          if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg ||
+                -f uv.lock || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
+             { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; }; then
+            echo "pytest=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$(git ls-files -- 'test_*.py' '*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
+                  ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
+            echo "pytest=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$(git ls-files -- '*.py' ':!tests/fixtures/**' ':!test/fixtures/**')" ]]; then
             echo "python=true" >> "$GITHUB_OUTPUT"
           fi
           if [[ -f package.json ]]; then echo "js=true" >> "$GITHUB_OUTPUT"; fi
@@ -760,7 +768,7 @@ jobs:
 
       - name: Pytest
         id: test
-        if: ${{ !cancelled() && steps.python-tools.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.python-tools.outcome == 'success' && steps.project.outputs.pytest == 'true' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
           ALLOW_NO_TESTS: ${{ inputs.allow-no-tests }}
