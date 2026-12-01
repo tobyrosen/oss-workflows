@@ -28,6 +28,9 @@ v4.3 removes the `runner` input and the `CI_RUNNER` override.
 Python projects run pytest discovery on every CI run. For projects that intentionally have zero tests, set
 `with: { allow-no-tests: true }` in the caller. Other pytest failures still block CI.
 
+Node and PHP checks require a positive test count from a supported runner. For a reviewed silent
+test script, set `with: { test-count: unverified }` in the caller. A reported count of zero still fails.
+
 For the blocking Socket scan on pushes and scheduled runs, pass
 `SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or use `secrets: inherit`.
 Pull requests show a skip notice because Socket manifest selection and generation require a trusted checkout.
