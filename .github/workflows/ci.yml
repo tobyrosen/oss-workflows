@@ -441,7 +441,8 @@ jobs:
             "${semgrep[@]}" "${scan[@]}" --disable-nosem --json --output "$SCAN_POLICY/proposed.json" .
             (
               cd "$baseline"
-              "${semgrep[@]}" "${scan[@]}" --disable-nosem --json --output "$SCAN_POLICY/base.json" .
+              # SARIF preserves the scanner's explicit in-source suppression record.
+              "${semgrep[@]}" "${scan[@]}" --sarif --output "$SCAN_POLICY/base.sarif" .
             )
             python3 -I - "$SCAN_POLICY" "$baseline" "$source" <<'PY' || result=$?
           import json
@@ -450,6 +451,7 @@ jobs:
           from difflib import SequenceMatcher
           from functools import cache
           from pathlib import Path
+          from urllib.parse import unquote
 
           policy, base, proposed = map(Path, sys.argv[1:])
 
@@ -471,8 +473,17 @@ jobs:
                   return ((0, 0, len(old_lines)),)
               return SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks()
 
-          reviewed = Counter(key(finding, finding["start"]["line"], finding["end"]["line"])
-                             for finding in results("base.json"))
+          reviewed = Counter()
+          baseline = json.loads((policy / "base.sarif").read_text(encoding="utf-8"))
+          for run in baseline["runs"]:
+              for finding in run.get("results", []):
+                  if not any(item["kind"] == "inSource" for item in finding.get("suppressions", [])):
+                      continue
+                  location = finding["locations"][0]["physicalLocation"]
+                  path = unquote(location["artifactLocation"]["uri"])
+                  span = location["region"]
+                  reviewed[(finding["ruleId"], path, span["startLine"], span["startColumn"],
+                            span["endLine"], span["endColumn"])] += 1
           failed = False
           for finding in results("proposed.json"):
               first, last = finding["start"]["line"], finding["end"]["line"]
