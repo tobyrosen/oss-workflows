@@ -697,8 +697,23 @@ jobs:
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
         if: ${{ !cancelled() && steps.dependency-checkout.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ ! -f osv-scanner.toml ]]; then printf '# No repo-level ignores\n' > osv-scanner.toml; fi
+          config=osv-scanner.toml
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ! -f "$config" ]]; then
+            # The Docker action can read a temporary config inside the mounted workspace.
+            config=$(mktemp .fleet-ci-osv.XXXXXX)
+          fi
+          echo "path=$config" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+              echo "::error::Cannot read the pull request base revision for OSV-Scanner"
+              exit 1
+            fi
+            base_config=$(git ls-tree --name-only "$BASE_SHA" -- osv-scanner.toml)
+            if [[ -n "$base_config" ]]; then git show "$BASE_SHA":osv-scanner.toml > "$config"; fi
+          fi
 
       - name: Scan dependencies with OSV-Scanner
         if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
@@ -706,8 +721,14 @@ jobs:
         with:
           scan-args: |-
             --recursive
-            --config /github/workspace/osv-scanner.toml
+            --config /github/workspace/${{ steps.osv-config.outputs.path }}
             ./
+
+      - name: Remove temporary OSV-Scanner config
+        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' && steps.osv-config.outputs.path != 'osv-scanner.toml' }}
+        env:
+          OSV_CONFIG: ${{ steps.osv-config.outputs.path }}
+        run: rm -f -- "$OSV_CONFIG"
 
       - name: Restore checkout before Semgrep
         id: security-checkout
