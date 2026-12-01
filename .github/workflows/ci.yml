@@ -135,12 +135,77 @@ jobs:
             tar -xz -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 .
 
+      - name: Prepare optional repo OSV-Scanner config
+        id: osv-config
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.dependencies == 'true' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          config=osv-scanner.toml
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ! -f "$config" ]]; then
+            # The Docker action can read a temporary config inside the mounted workspace.
+            config=$(mktemp .fleet-ci-osv.XXXXXX)
+          fi
+          echo "path=$config" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+              echo "::error::Cannot read the pull request base revision for OSV-Scanner"
+              exit 1
+            fi
+            base_config=$(git ls-tree --name-only "$BASE_SHA" -- osv-scanner.toml)
+            if [[ -n "$base_config" ]]; then git show "$BASE_SHA":osv-scanner.toml > "$config"; fi
+          fi
+
+      - name: Scan dependencies with OSV-Scanner
+        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
+        uses: google/osv-scanner-action/osv-scanner-action@a345acffa64b0eaede81a3d9aae6141214d9c8fc # v2.6.0
+        with:
+          scan-args: |-
+            --recursive
+            --config /github/workspace/${{ steps.osv-config.outputs.path }}
+            ./
+
+      - name: Remove temporary OSV-Scanner config
+        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' && steps.osv-config.outputs.path != 'osv-scanner.toml' }}
+        env:
+          OSV_CONFIG: ${{ steps.osv-config.outputs.path }}
+        run: rm -f -- "$OSV_CONFIG"
+
       - name: Set up uv
         id: uv-setup
         if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.python == 'true' || steps.project.outputs.fixture == '') }}
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: false
+
+      - name: Semgrep baseline and repository rules
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.uv-setup.outcome == 'success' }}
+        run: |
+          rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
+          for directory in .semgrep semgrep-rules .semgrep-rules; do
+            if [[ -d "$directory" ]]; then rules+=(--config "$directory"); fi
+          done
+          # The security scanner has its own runtime and scans all project types.
+          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" \
+            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
+            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
+            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
+
+      - name: Check commit messages for session links
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Unexpected commit SHA"
+            exit 1
+          fi
+          messages=$(git log --format=%B "$BASE_SHA..$HEAD_SHA")
+          if grep -Eq 'Claude-Session:|claude\.ai/code/' <<< "$messages"; then
+            echo "::error::PR commit messages contain session links"
+            exit 1
+          fi
 
       - name: Select and install project Python
         id: python-setup
@@ -687,81 +752,6 @@ jobs:
             fi
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
             vendor/bin/phpunit --fail-on-empty-test-suite
-          fi
-
-      - name: Restore checkout before OSV-Scanner
-        id: dependency-checkout
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.dependencies == 'true' }}
-        run: *restore-checkout
-
-      - name: Prepare optional repo OSV-Scanner config
-        id: osv-config
-        if: ${{ !cancelled() && steps.dependency-checkout.outcome == 'success' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          config=osv-scanner.toml
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ! -f "$config" ]]; then
-            # The Docker action can read a temporary config inside the mounted workspace.
-            config=$(mktemp .fleet-ci-osv.XXXXXX)
-          fi
-          echo "path=$config" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
-              echo "::error::Cannot read the pull request base revision for OSV-Scanner"
-              exit 1
-            fi
-            base_config=$(git ls-tree --name-only "$BASE_SHA" -- osv-scanner.toml)
-            if [[ -n "$base_config" ]]; then git show "$BASE_SHA":osv-scanner.toml > "$config"; fi
-          fi
-
-      - name: Scan dependencies with OSV-Scanner
-        if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
-        uses: google/osv-scanner-action/osv-scanner-action@a345acffa64b0eaede81a3d9aae6141214d9c8fc # v2.6.0
-        with:
-          scan-args: |-
-            --recursive
-            --config /github/workspace/${{ steps.osv-config.outputs.path }}
-            ./
-
-      - name: Remove temporary OSV-Scanner config
-        if: ${{ !cancelled() && steps.osv-config.outputs.path != '' && steps.osv-config.outputs.path != 'osv-scanner.toml' }}
-        env:
-          OSV_CONFIG: ${{ steps.osv-config.outputs.path }}
-        run: rm -f -- "$OSV_CONFIG"
-
-      - name: Restore checkout before Semgrep
-        id: security-checkout
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' }}
-        run: *restore-checkout
-
-      - name: Semgrep baseline and repository rules
-        if: ${{ !cancelled() && steps.security-checkout.outcome == 'success' && steps.uv-setup.outcome == 'success' }}
-        run: |
-          rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
-          for directory in .semgrep semgrep-rules .semgrep-rules; do
-            if [[ -d "$directory" ]]; then rules+=(--config "$directory"); fi
-          done
-          # The security scanner has its own runtime and scans all project types.
-          uvx --no-config --python 3.12 semgrep@1.172.0 scan --error --strict --metrics=off "${rules[@]}" \
-            --exclude-rule yaml.github-actions.security.secrets-inherit.secrets-inherit \
-            --exclude='**/.venv/**' --exclude='**/node_modules/**' --exclude='**/target/**' \
-            --exclude='**/tests/fixtures/**' --exclude='**/test/fixtures/**' .
-
-      - name: Check commit messages for session links
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' && github.event_name == 'pull_request' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Unexpected commit SHA"
-            exit 1
-          fi
-          messages=$(git log --format=%B "$BASE_SHA..$HEAD_SHA")
-          if grep -Eq 'Claude-Session:|claude\.ai/code/' <<< "$messages"; then
-            echo "::error::PR commit messages contain session links"
-            exit 1
           fi
 
       - name: Record fixture job result
