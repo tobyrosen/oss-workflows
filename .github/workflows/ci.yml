@@ -379,14 +379,53 @@ jobs:
               if path and b"bandit.plugins" in path.read_bytes():
                   raise SystemExit(f"{plugin_error}. Found bandit.plugins in {path.name}")
 
-          distribution = re.compile(rb"(?<![\w./-])bandit[-_][a-z0-9][\w.-]*(?![\w./-])", re.IGNORECASE)
-          for name in ("uv.lock", "pyproject.toml", *(path.name for path in policy.glob("requirements*.txt"))):
-              path = policy_file(name)
-              if path and distribution.search(path.read_bytes()):
+          requirement = re.compile(r"^\s*([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)(?=\s*(?:[\[<>=!~;@]|$)|\s+--)",
+                                   re.IGNORECASE | re.ASCII)
+          archive = re.compile(r"\.(?:whl|zip|tar(?:\.(?:gz|bz2|xz|lz|lzma))?|tgz|tbz|txz|tlz)$", re.IGNORECASE)
+
+          def requirement_name(declaration):
+              match = requirement.match(declaration)
+              return match[1] if match else ""
+
+          def requirements_names(path):
+              continued = ""
+              for line in path.read_text(encoding="utf-8-sig", errors="replace").split("\n"):
+                  if line.endswith("\\") and not line.lstrip().startswith("#"):
+                      continued += line[:-1]
+                      continue
+                  declaration = re.split(r"(?:^|\s)#", continued + line, maxsplit=1)[0]
+                  continued = ""
+                  match = requirement.match(declaration)
+                  if match:
+                      tail = declaration[match.end():].lstrip()
+                      if not (archive.search(match[1]) and (not tail or tail.startswith((";", "--")))):
+                          yield match[1]
+
+          def check_distributions(path, names):
+              if any(isinstance(name, str) and name.lower().startswith(("bandit-", "bandit_")) for name in names):
                   raise SystemExit(f"{plugin_error}. Found a Bandit plugin distribution in {path.name}")
 
           pyproject = policy_file("pyproject.toml")
           project = tomllib.loads(pyproject.read_text(encoding="utf-8")) if pyproject else {}
+          if pyproject:
+              metadata = project.get("project", {})
+              check_distributions(pyproject, map(requirement_name, metadata.get("dependencies", [])))
+              for dependencies in metadata.get("optional-dependencies", {}).values():
+                  check_distributions(pyproject, map(requirement_name, dependencies))
+              poetry = project.get("tool", {}).get("poetry", {})
+              check_distributions(pyproject, poetry.get("dependencies", {}))
+              check_distributions(pyproject, poetry.get("dev-dependencies", {}))
+              for group in poetry.get("group", {}).values():
+                  check_distributions(pyproject, group.get("dependencies", {}))
+
+          for path in policy.glob("requirements*.txt"):
+              check_distributions(path, requirements_names(policy_file(path.name)))
+
+          lockfile = policy_file("uv.lock")
+          if lockfile:
+              with lockfile.open("rb") as file:
+                  lock = tomllib.load(file)
+              check_distributions(lockfile, (package.get("name") for package in lock.get("package", [])))
 
           # Pass a normalized INI so Bandit handles the same values as the policy check.
           source_ini = policy_file(".bandit")

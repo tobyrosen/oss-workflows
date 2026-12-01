@@ -28,11 +28,12 @@ v4.3 removes the `runner` input and the `CI_RUNNER` override.
 CI runs pytest when it detects Python test files or pytest configuration. If pytest can collect zero tests by design,
 set `with: { allow-no-tests: true }` in the caller to accept exit code 5. Other pytest failures block CI.
 
-Shared CI runs Bandit 1.9.4 with its built-in rules. The Bandit step uses a local text check for
-`bandit.plugins` in `pyproject.toml`, `setup.cfg` and `setup.py`, and for distribution names starting
-with `bandit-` or `bandit_` in `uv.lock`, `requirements*.txt` and `pyproject.toml`. Matches and unknown
-enabled test IDs fail CI. On pull requests, Bandit scans the proposed code twice, once with the base
-revision's policy and once with the proposed revision's policy. Both passes must succeed.
+Shared CI runs Bandit 1.9.4 with its built-in rules. The Bandit step checks for `bandit.plugins` in
+`pyproject.toml`, `setup.cfg` and `setup.py`. It also rejects dependency distribution names starting
+with `bandit-` or `bandit_` in `requirements*.txt`, project and Poetry dependency declarations in
+`pyproject.toml`, and package entries in `uv.lock`. Matches and unknown enabled test IDs fail CI.
+On pull requests, Bandit scans the proposed code twice, once with the base revision's policy and
+once with the proposed revision's policy. Both passes must succeed.
 
 Node, PHP, Go and Rust test steps fail if the test command fails or if detected tests yield no evidence
 that any tests ran.
