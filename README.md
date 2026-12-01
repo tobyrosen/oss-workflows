@@ -11,9 +11,9 @@ Reusable GitHub Actions workflows (CI + release) shared by my public projects.
 
 MIT
 
-## v4.3 (one job)
+## v4.3
 
-The reusable workflow runs every check in one job named `ci`, giving callers one required check, `ci / ci`.
+Use `ci / ci` as the required check. It reports Socket failures along with the other CI checks.
 Every action is pinned to a full commit SHA. Call the workflow with its commit SHA:
 
 ```yaml
@@ -28,12 +28,18 @@ v4.3 removes the `runner` input and the `CI_RUNNER` override.
 CI runs pytest when it detects Python test files or pytest configuration. If pytest can collect zero tests by design,
 set `with: { allow-no-tests: true }` in the caller to accept exit code 5. Other pytest failures block CI.
 
-Shared CI runs Bandit’s built-in rules only. The Bandit step fails when the policy revision declares a plugin
-provider, enables an unknown test ID, or supplies dependency metadata that CI cannot inspect without executing
-project code. Pull requests use the base revision’s policy.
+Shared CI runs Bandit 1.9.4 with its built-in rules. The Bandit step uses a local text check for
+`bandit.plugins` in `pyproject.toml`, `setup.cfg` and `setup.py`, and for distribution names starting
+with `bandit-` or `bandit_` in `uv.lock`, `requirements*.txt` and `pyproject.toml`. Matches and unknown
+enabled test IDs fail CI. Pull requests use the base revision for both the text check and the Bandit config.
 
-Node, PHP, Go and Rust test commands determine their steps’ exit status.
+Node, PHP, Go and Rust test steps fail if the test command fails or if detected tests yield no evidence
+that any tests ran.
+
+OSV-Scanner uses `osv-scanner.toml` from the revision being scanned. Review new OSV ignores in the pull
+request diff as you would inline suppressions.
 
 The blocking Socket scan runs on pushes, scheduled runs, and pull requests from the same repository
 when the caller supplies `SOCKET_SECURITY_API_KEY` as a reusable-workflow secret or uses `secrets: inherit`.
-Socket runs before the Node dependency audit.
+The dedicated `socket` job checks out the repository and runs the scan. Fork pull requests skip that job
+and proceed to `ci`.
