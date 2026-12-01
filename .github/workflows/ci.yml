@@ -345,10 +345,13 @@ jobs:
           trap 'rm -rf -- "$scratch"' EXIT
           uv run --no-config --no-project --python 3.12 --with bandit python -I - "$policy" "$scratch" <<'PY'
           import configparser
+          import re
+          import shlex
           import subprocess
           import sys
           import tomllib
           from pathlib import Path
+          from urllib.parse import unquote
 
           policy, scratch = map(Path, sys.argv[1:])
 
@@ -362,38 +365,96 @@ jobs:
 
           pyproject = policy_file("pyproject.toml")
           project = tomllib.loads(pyproject.read_text(encoding="utf-8")) if pyproject else {}
-          # Install reviewed wheels in a tool directory. Building a project or processing
-          # its .pth files would execute code before the scan.
-          deps = []
-          if policy_file("uv.lock"):
-              exported = scratch / "requirements.txt"
-              subprocess.run(["uv", "export", "--no-config", "--frozen", "--all-extras",
-                              "--no-emit-workspace", "--output-file", str(exported)],
-                             cwd=policy, check=True, stdout=subprocess.DEVNULL)
-              deps += ["-r", str(exported)]
-          else:
-              requirements = policy_file("requirements.txt")
-              if requirements:
-                  deps += ["-r", str(requirements)]
-              metadata = project.get("project", {})
-              static = [*metadata.get("dependencies", []),
-                        *metadata.get("optional-dependencies", {}).get("dev", [])]
-              setup = policy_file("setup.cfg")
-              if setup:
-                  parser = configparser.ConfigParser(interpolation=None)
-                  parser.read(setup, encoding="utf-8")
-                  static += parser.get("options", "install_requires", fallback="").splitlines()
-              if static:
-                  declared = scratch / "project-requirements.txt"
-                  declared.write_text("\n".join(static) + "\n", encoding="utf-8")
-                  deps += ["-r", str(declared)]
-          if deps:
-              plugins = scratch / "plugins"
+
+          def plugin_name(requirement):
+              match = re.match(r"^\s*(bandit[\w.-]*)(?=\s*(?:[<>=!~;@\[]|$))", requirement, re.I)
+              if match and match[1].lower() != "bandit":
+                  return re.sub(r"[-_.]+", "-", match[1]).lower()
+              return None
+
+          def requirement_lines(text):
+              for line in text.replace("\\\n", " ").splitlines():
+                  line = re.split(r"(?:^|\s+)#", line, maxsplit=1)[0].strip()
+                  if line:
+                      yield line
+
+          def read_requirements(path, seen):
+              if path.resolve() in seen:
+                  return
+              seen.add(path.resolve())
+              for line in requirement_lines(path.read_text(encoding="utf-8")):
+                  include = re.match(r"^(?:-r\s*|--requirement(?:\s+|=))(.+)$", line)
+                  if include:
+                      (name,) = shlex.split(include[1])
+                      nested = policy_file(path.parent / name)
+                      if nested is None:
+                          raise SystemExit(f"Missing requirements file in Bandit policy revision: {name}")
+                      yield from read_requirements(nested, seen)
+                  else:
+                      yield line
+
+          metadata = project.get("project", {})
+          declarations = list(metadata.get("dependencies", []))
+          for group in (*metadata.get("optional-dependencies", {}).values(), *project.get("dependency-groups", {}).values()):
+              declarations.extend(entry for entry in group if isinstance(entry, str))
+          requirements = policy_file("requirements.txt")
+          if requirements:
+              declarations.extend(read_requirements(requirements, set()))
+          setup = policy_file("setup.cfg")
+          if setup:
+              parser = configparser.ConfigParser(interpolation=None)
+              parser.read(setup, encoding="utf-8")
+              declarations.extend(requirement_lines(parser.get("options", "install_requires", fallback="")))
+              if parser.has_section("options.extras_require"):
+                  for _, value in parser.items("options.extras_require"):
+                      declarations.extend(requirement_lines(value))
+          declared = {name for requirement in declarations if (name := plugin_name(requirement))}
+          locked_packages = []
+          locked_requirements = []
+          lockfile = policy_file("uv.lock") if declared else None
+          if lockfile:
+              lock = tomllib.loads(lockfile.read_text(encoding="utf-8"))
+              locked_packages = [package for package in lock.get("package", []) if package["name"] in declared]
+          locked = {package["name"] for package in locked_packages}
+          if locked:
+              exported = subprocess.check_output([
+                  "uv", "export", "--no-config", "--frozen", "--all-extras", "--all-groups",
+                  "--no-emit-workspace", "--no-annotate", "--no-header",
+              ], cwd=policy, text=True)
+              references = {}
+              for package in locked_packages:
+                  name, source = package["name"], package["source"]
+                  if "path" in source:
+                      path = (policy / source["path"]).resolve()
+                      references[path.as_uri()] = name
+                  if "url" in source:
+                      references[source["url"]] = name
+              for line in requirement_lines(exported):
+                  # uv can export direct wheels as bare URLs instead of named requirements.
+                  reference, *options = line.split(maxsplit=1)
+                  if reference.startswith(("./", "../", "/")):
+                      reference = (policy / unquote(reference)).resolve().as_uri()
+                  if reference in references:
+                      line = " ".join([f"{references[reference]} @ {reference}", *options])
+                  if plugin_name(line) in locked:
+                      locked_requirements.append(line)
+              if locked - {plugin_name(line) for line in locked_requirements}:
+                  raise SystemExit("Cannot export the declared Bandit plugins from the policy lock")
+          unlocked = declared - locked
+          unlocked_requirements = [entry for entry in declarations if plugin_name(entry) in unlocked]
+
+          # Install only plugin wheels. Add their directory directly so Python never processes .pth files.
+          plugins = scratch / "plugins"
+          for name, entries in (("locked", locked_requirements), ("declared", unlocked_requirements)):
+              if not entries:
+                  continue
+              selected = scratch / f"{name}-plugins.txt"
+              selected.write_text("\n".join(entries) + "\n", encoding="utf-8")
               subprocess.run(["uv", "pip", "install", "--no-config", "--no-build",
-                              "--python", sys.executable, "--target", str(plugins), *deps],
+                              "--no-deps", "--python", sys.executable, "--target", str(plugins),
+                              "-r", str(selected)],
                              cwd=policy, check=True)
-              # Add the wheel directory directly so Python never interprets its .pth files.
-              sys.path.append(str(plugins))
+          sys.path.append(str(plugins))
 
           from bandit.cli.main import main
 
