@@ -445,6 +445,15 @@ jobs:
           echo "FLEET_CI_PYTHON=$python" >> "$GITHUB_ENV"
           dirname "$python" >> "$GITHUB_PATH"
 
+      - name: Require the caller's pre-commit configuration
+        if: >-
+          ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.fixture == '' &&
+              steps.project.outputs.pre-commit != 'true' &&
+              !startsWith(github.workflow_ref, 'tobyrosen/oss-workflows/.github/workflows/ci.yml@') }}
+        run: |
+          echo "::error::The caller must provide .pre-commit-config.yaml"
+          exit 1
+
       - name: Set up Node for pre-commit
         id: hooks-node
         if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.project.outputs.js == 'true' }}
@@ -485,7 +494,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.fixture == '' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node.outcome != 'failure' && steps.hooks-node-install.outcome != 'failure' && steps.hooks-rust.outcome != 'failure' }}
         run: |
           hooks="$RUNNER_TEMP/fleet-ci-hooks"
-          uv venv --no-config --python "$FLEET_CI_PYTHON" --clear "$hooks"
+          uv venv --no-config --python 3.12 --clear "$hooks"
           uv pip install --no-config --python "$hooks/bin/python" pre-commit
           echo "$hooks/bin" >> "$GITHUB_PATH"
 
