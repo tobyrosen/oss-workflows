@@ -28,9 +28,9 @@ v4.3 removes the `runner` input and the `CI_RUNNER` override.
 Python projects run pytest discovery on every CI run. For projects that intentionally have zero tests, set
 `with: { allow-no-tests: true }` in the caller. Other pytest failures still block CI.
 
-Shared CI runs Bandit's built-in rules only. Bandit plugins are unsupported. A policy revision that declares
-another distribution with `bandit` in its name or enables an unknown Bandit test ID fails the Bandit step.
-Pull requests use the base revision's policy.
+Shared CI runs Bandit’s built-in rules only. The Bandit step fails when the policy revision declares a plugin
+provider, enables an unknown test ID, or supplies dependency metadata that CI cannot inspect without executing
+project code. Pull requests use the base revision’s policy.
 
 Node, PHP, Go and Rust test commands determine their steps’ exit status.
 
