@@ -1,0 +1,15 @@
+repos:
+  - repo: local
+    hooks:
+      - id: check-setting
+        name: check-setting
+        language: system
+        entry: cargo run --quiet --locked -- structure
+        files: ^setting\.txt$
+        verbose: true
+      - id: trailing-whitespace
+        name: trailing-whitespace
+        language: system
+        entry: cargo run --quiet --locked -- style
+        files: ^setting\.txt$
+        verbose: true

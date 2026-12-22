@@ -1,0 +1,8 @@
+{
+  "name": "fleet-ci-node-zero-tests",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-name-pattern=nonexistent_test_name"
+  }
+}

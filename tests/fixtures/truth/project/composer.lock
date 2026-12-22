@@ -1,0 +1,32 @@
+{
+  "content-hash": "c516546ed09c355bc9ac468aac271897",
+  "packages": [
+    {
+      "name": "fleet/addition",
+      "version": "1.0.0",
+      "autoload": {
+        "files": [
+          "sum.php"
+        ]
+      },
+      "type": "library",
+      "dist": {
+        "type": "path",
+        "url": "lib"
+      },
+      "transport-options": {
+        "symlink": false,
+        "relative": true
+      }
+    }
+  ],
+  "packages-dev": [],
+  "aliases": [],
+  "minimum-stability": "stable",
+  "stability-flags": {},
+  "prefer-stable": false,
+  "prefer-lowest": false,
+  "platform": {},
+  "platform-dev": {},
+  "plugin-api-version": "2.6.0"
+}

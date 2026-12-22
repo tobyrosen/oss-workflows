@@ -1,0 +1,9 @@
+{
+  "name": "fleet/fixture",
+  "repositories": [{"type": "path", "url": "lib", "options": {"symlink": false}}],
+  "require": {"fleet/addition": "1.0.0"},
+  "scripts": {
+    "build": "@php build.php",
+    "test": "@php SumTest.php"
+  }
+}

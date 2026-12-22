@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleet-ci-private-audit-fixture"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["h11==0.16.0"]
+
+[tool.setuptools]
+py-modules = ["fleet_ci_private_audit_fixture"]
