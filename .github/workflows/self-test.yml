@@ -1,0 +1,299 @@
+name: CI self-test
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Run fixtures in sequence to limit runner demand per self-test.
+  scan-clean:
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: scan-clean
+
+  scan-findings:
+    needs: scan-clean
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: scan-findings
+
+  projects-diagnostics:
+    needs: scan-findings
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: projects-diagnostics
+
+  projects-tests:
+    needs: projects-diagnostics
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: projects-tests
+
+  projects-clean:
+    needs: projects-tests
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: projects-clean
+
+  projects-advisory:
+    needs: projects-clean
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: projects-advisory
+
+  node-tools:
+    needs: projects-advisory
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: node-tools
+
+  missing-config:
+    needs: node-tools
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: missing-config
+
+  python-lint:
+    needs: missing-config
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-lint
+
+  python-test:
+    needs: python-lint
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-test
+
+  python-format:
+    needs: python-test
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-format
+
+  python-clean:
+    needs: python-format
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-clean
+
+  python-zero-tests:
+    needs: python-clean
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-zero-tests
+
+  python-minimum-version:
+    needs: python-zero-tests
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-minimum-version
+
+  python-unlocked-requirements:
+    needs: python-minimum-version
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-unlocked-requirements
+
+  python-unlocked-package:
+    needs: python-unlocked-requirements
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-unlocked-package
+
+  python-audit-clean:
+    needs: python-unlocked-package
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-audit-clean
+
+  python-audit-vulnerable:
+    needs: python-audit-clean
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: python-audit-vulnerable
+
+  node-test:
+    needs: python-audit-vulnerable
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: node-test
+
+  node-zero-tests:
+    needs: node-test
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: node-zero-tests
+
+  node-only-failure:
+    needs: node-zero-tests
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      self-test-fixture: node-only-failure
+
+  verify:
+    name: Verify fixture outcomes
+    needs:
+      - scan-clean
+      - scan-findings
+      - projects-diagnostics
+      - projects-tests
+      - projects-clean
+      - projects-advisory
+      - node-tools
+      - missing-config
+      - python-lint
+      - python-test
+      - python-format
+      - python-clean
+      - python-zero-tests
+      - python-minimum-version
+      - python-unlocked-requirements
+      - python-unlocked-package
+      - python-audit-clean
+      - python-audit-vulnerable
+      - node-test
+      - node-zero-tests
+      - node-only-failure
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      SCAN_CLEAN_RESULT: ${{ needs.scan-clean.outputs.fixture-result }}
+      SCAN_FINDINGS_RESULT: ${{ needs.scan-findings.outputs.fixture-result }}
+      PROJECTS_DIAGNOSTICS_RESULT: ${{ needs.projects-diagnostics.outputs.fixture-result }}
+      PROJECTS_TESTS_RESULT: ${{ needs.projects-tests.outputs.fixture-result }}
+      PROJECTS_CLEAN_RESULT: ${{ needs.projects-clean.outputs.fixture-result }}
+      PROJECTS_ADVISORY_RESULT: ${{ needs.projects-advisory.outputs.fixture-result }}
+      MISSING_CONFIG_RESULT: ${{ needs.missing-config.outputs.fixture-result }}
+      NODE_TOOLS_RESULT: ${{ needs.node-tools.outputs.fixture-result }}
+      PYTHON_LINT_RESULT: ${{ needs.python-lint.outputs.fixture-result }}
+      PYTHON_TEST_RESULT: ${{ needs.python-test.outputs.fixture-result }}
+      PYTHON_FORMAT_RESULT: ${{ needs.python-format.outputs.fixture-result }}
+      PYTHON_CLEAN_RESULT: ${{ needs.python-clean.outputs.fixture-result }}
+      PYTHON_ZERO_TESTS_RESULT: ${{ needs.python-zero-tests.outputs.fixture-result }}
+      PYTHON_MINIMUM_VERSION_RESULT: ${{ needs.python-minimum-version.outputs.fixture-result }}
+      PYTHON_UNLOCKED_REQUIREMENTS_RESULT: ${{ needs.python-unlocked-requirements.outputs.fixture-result }}
+      PYTHON_UNLOCKED_PACKAGE_RESULT: ${{ needs.python-unlocked-package.outputs.fixture-result }}
+      PYTHON_AUDIT_CLEAN_RESULT: ${{ needs.python-audit-clean.outputs.fixture-result }}
+      PYTHON_AUDIT_VULNERABLE_RESULT: ${{ needs.python-audit-vulnerable.outputs.fixture-result }}
+      NODE_TEST_RESULT: ${{ needs.node-test.outputs.fixture-result }}
+      NODE_ZERO_TESTS_RESULT: ${{ needs.node-zero-tests.outputs.fixture-result }}
+      NODE_ONLY_FAILURE_RESULT: ${{ needs.node-only-failure.outputs.fixture-result }}
+      LINT_ERROR: ${{ needs.python-lint.outputs.python-lint }}
+      LINT_TEST: ${{ needs.python-lint.outputs.python-test }}
+      PYTEST_ERROR: ${{ needs.python-test.outputs.python-test }}
+      PYTEST_LINT: ${{ needs.python-test.outputs.python-lint }}
+      FORMAT_ERROR: ${{ needs.python-format.outputs.python-format }}
+      FORMAT_LINT: ${{ needs.python-format.outputs.python-lint }}
+      FORMAT_TEST: ${{ needs.python-format.outputs.python-test }}
+      CLEAN_LINT: ${{ needs.python-clean.outputs.python-lint }}
+      CLEAN_TEST: ${{ needs.python-clean.outputs.python-test }}
+      CLEAN_FORMAT: ${{ needs.python-clean.outputs.python-format }}
+      PYTEST_ZERO: ${{ needs.python-zero-tests.outputs.python-test }}
+      MINIMUM_VERSION_TEST: ${{ needs.python-minimum-version.outputs.python-test }}
+      UNLOCKED_REQUIREMENTS_TEST: ${{ needs.python-unlocked-requirements.outputs.python-test }}
+      UNLOCKED_PACKAGE_TEST: ${{ needs.python-unlocked-package.outputs.python-test }}
+      AUDIT_CLEAN_TEST: ${{ needs.python-audit-clean.outputs.python-test }}
+      NODE_ERROR: ${{ needs.node-test.outputs.node-test }}
+      NODE_ZERO: ${{ needs.node-zero-tests.outputs.node-test }}
+      NODE_ONLY_ERROR: ${{ needs.node-only-failure.outputs.node-test }}
+      NODE_ONLY_SEQUENCE: ${{ needs.node-only-failure.outputs.node-sequence }}
+    steps:
+      - name: Check fixture results and exit codes
+        shell: bash
+        run: |
+          status=0
+          expect() {
+            local label=$1 actual=$2 expected=$3
+            if [[ "$actual" == "$expected" ]]; then
+              printf '%s — %s as expected (exit %s)\n' "$label" "$([[ $expected == 0 ]] && echo PASS || echo FAIL)" "$actual"
+            else
+              printf '::error::%s expected exit %s, got %s\n' "$label" "$expected" "${actual:-missing}"
+              status=1
+            fi
+          }
+          expect_result() {
+            local label=$1 actual=$2 expected=$3
+            if [[ "$actual" == "$expected" ]]; then
+              printf '%s — %s as expected\n' "$label" "$([[ $expected == success ]] && echo PASS || echo FAIL)"
+            else
+              printf '::error::%s expected %s, got %s\n' "$label" "$expected" "${actual:-missing}"
+              status=1
+            fi
+          }
+          # The callee emits a result only after verifying the exact step outcomes,
+          # diagnostics, versions, report contents and removal of temporary inputs.
+          expect_result 'scan-clean' "$SCAN_CLEAN_RESULT" success
+          expect_result 'scan-findings' "$SCAN_FINDINGS_RESULT" failure
+          expect_result 'projects-diagnostics' "$PROJECTS_DIAGNOSTICS_RESULT" failure
+          expect_result 'projects-tests' "$PROJECTS_TESTS_RESULT" failure
+          expect_result 'projects-clean' "$PROJECTS_CLEAN_RESULT" success
+          expect_result 'projects-advisory' "$PROJECTS_ADVISORY_RESULT" success
+          expect_result 'missing-config' "$MISSING_CONFIG_RESULT" failure
+          expect_result 'node-tools' "$NODE_TOOLS_RESULT" success
+          expect_result 'python-lint' "$PYTHON_LINT_RESULT" failure
+          expect_result 'python-test' "$PYTHON_TEST_RESULT" failure
+          expect_result 'python-format' "$PYTHON_FORMAT_RESULT" success
+          expect_result 'python-clean' "$PYTHON_CLEAN_RESULT" success
+          expect_result 'python-zero-tests' "$PYTHON_ZERO_TESTS_RESULT" failure
+          expect_result 'python-minimum-version' "$PYTHON_MINIMUM_VERSION_RESULT" success
+          expect_result 'python-unlocked-requirements' "$PYTHON_UNLOCKED_REQUIREMENTS_RESULT" success
+          expect_result 'python-unlocked-package' "$PYTHON_UNLOCKED_PACKAGE_RESULT" success
+          expect_result 'python-audit-clean' "$PYTHON_AUDIT_CLEAN_RESULT" success
+          expect_result 'python-audit-vulnerable / known h11 advisory' "$PYTHON_AUDIT_VULNERABLE_RESULT" failure
+          expect_result 'node-test' "$NODE_TEST_RESULT" failure
+          expect_result 'node-zero-tests' "$NODE_ZERO_TESTS_RESULT" failure
+          expect_result 'node-only-failure' "$NODE_ONLY_FAILURE_RESULT" failure
+          expect 'python-lint / Ruff' "$LINT_ERROR" 1
+          expect 'python-lint / pytest' "$LINT_TEST" 0
+          expect 'python-test / Ruff' "$PYTEST_LINT" 0
+          expect 'python-test / pytest' "$PYTEST_ERROR" 1
+          expect 'python-format / Ruff' "$FORMAT_LINT" 0
+          expect 'python-format / pytest' "$FORMAT_TEST" 0
+          expect 'python-format / advisory Ruff format' "$FORMAT_ERROR" 1
+          expect 'python-clean / Ruff' "$CLEAN_LINT" 0
+          expect 'python-clean / pytest' "$CLEAN_TEST" 0
+          expect 'python-clean / Ruff format' "$CLEAN_FORMAT" 0
+          expect 'python-zero-tests / pytest' "$PYTEST_ZERO" 5
+          expect 'python-minimum-version / pytest' "$MINIMUM_VERSION_TEST" 0
+          expect 'python-unlocked-requirements / pytest' "$UNLOCKED_REQUIREMENTS_TEST" 0
+          expect 'python-unlocked-package / pytest' "$UNLOCKED_PACKAGE_TEST" 0
+          expect 'python-audit-clean / pytest' "$AUDIT_CLEAN_TEST" 0
+          expect 'node-test / Node test gate' "$NODE_ERROR" 1
+          expect 'node-zero-tests / Node test gate' "$NODE_ZERO" 1
+          expect 'node-only-failure / Node test gate' "$NODE_ONLY_ERROR" 1
+          if [[ "$NODE_ONLY_SEQUENCE" == 'failure success success' ]]; then
+            echo 'node-only-failure — npm audit passed, Node tests failed, and Prettier still ran successfully'
+          else
+            printf '::error::node-only-failure expected test, audit and Prettier outcomes of failure success success, got %s\n' "${NODE_ONLY_SEQUENCE:-missing}"
+            status=1
+          fi
+          exit "$status"

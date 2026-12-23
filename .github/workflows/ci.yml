@@ -6,6 +6,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      self-test-fixture:
+        description: Fixture name for this repository's self-test workflow only
+        type: string
+        default: ""
       allow-no-tests:
         description: Allow pytest exit 5 for projects that intentionally have no tests
         required: false
@@ -23,6 +27,10 @@ on:
         value: ${{ jobs.ci.outputs.python-format }}
       node-test:
         value: ${{ jobs.ci.outputs.node-test }}
+      fixture-result:
+        value: ${{ jobs.ci.outputs.fixture-result }}
+      node-sequence:
+        value: ${{ jobs.ci.outputs.node-sequence }}
 
 permissions:
   contents: read
@@ -37,32 +45,60 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     concurrency:
-      group: "ci-${{ github.repository }}-${{ github.ref }}"
+      group: "ci-${{ github.repository }}-${{ github.ref }}${{ inputs.self-test-fixture != '' && format('-self-test-{0}', github.run_id) || '' }}"
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    # Only this host's own verifier can accept a deliberately failing fixture.
+    continue-on-error: >-
+      ${{ inputs.self-test-fixture != '' && github.event_name != 'merge_group' &&
+          !startsWith(github.event_name, 'pull_request_') &&
+          github.repository == 'tobyrosen/oss-workflows' &&
+          startsWith(github.workflow_ref, format('{0}/.github/workflows/self-test.yml@', github.repository)) }}
     outputs:
       python-lint: ${{ steps.lint.outputs.status }}
       python-test: ${{ steps.test.outputs.status }}
       python-format: ${{ steps.format.outputs.status }}
       node-test: ${{ steps.node-test.outputs.status }}
+      fixture-result: ${{ steps.fixture-result.outputs.result }}
+      node-sequence: ${{ steps.fixture-result.outputs.node-sequence }}
     steps:
       - name: Check Socket scan result
+        id: socket-result
         if: ${{ needs.socket.result != 'success' && needs.socket.result != 'skipped' }}
         run: |
           echo "::error::Socket scan did not succeed"
           exit 1
 
       - name: Reject unsupported pull request events
-        if: ${{ github.event_name == 'merge_group' || startsWith(github.event_name, 'pull_request_') }}
+        id: event-guard
+        if: >-
+          ${{ github.event_name == 'merge_group' || startsWith(github.event_name, 'pull_request_') ||
+              (inputs.self-test-fixture == 'scan-clean' && github.repository == 'tobyrosen/oss-workflows' &&
+               startsWith(github.workflow_ref, format('{0}/.github/workflows/self-test.yml@', github.repository))) }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
-            echo "::error::Merge queues are not supported by this workflow"
-          else
-            echo "::error::Use the pull_request event to validate proposed changes"
-          fi
-          exit 1
+          check_event() {
+            case "$1" in
+              merge_group) echo "::error::Merge queues are not supported by this workflow"; return 1 ;;
+              pull_request_*) echo "::error::Use the pull_request event to validate proposed changes"; return 1 ;;
+            esac
+          }
+          # An actual unsupported event still stops the job before checkout.
+          check_event "$GITHUB_EVENT_NAME"
+          check_event pull_request
+          for event in merge_group pull_request_target; do
+            status=0
+            message=$(check_event "$event") || status=$?
+            case "$event" in
+              merge_group) expected="::error::Merge queues are not supported by this workflow" ;;
+              *) expected="::error::Use the pull_request event to validate proposed changes" ;;
+            esac
+            [[ "$status" == 1 && "$message" == "$expected" ]]
+            echo "Simulated $event rejected (exit $status) $message"
+          done
+          echo "simulated=true" >> "$GITHUB_OUTPUT"
 
       - &checkout
         name: Check out repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -70,11 +106,52 @@ jobs:
 
       - name: Detect project paths
         id: project
+        env:
+          FIXTURE: ${{ inputs.self-test-fixture }}
+          CALLER: ${{ github.workflow_ref }}
         run: |
           directory=.
+          if [[ -n "$FIXTURE" ]]; then
+            case "$GITHUB_REPOSITORY" in
+              tobyrosen/oss-workflows) ;;
+              *) echo "::error::Fixture mode is restricted to tobyrosen/oss-workflows"; exit 1 ;;
+            esac
+            case "$CALLER" in
+              "$GITHUB_REPOSITORY/.github/workflows/self-test.yml@"*) ;;
+              *) echo "::error::Fixture mode requires the host self-test caller"; exit 1 ;;
+            esac
+            case "$FIXTURE" in
+              python-lint|python-test|python-format|python-clean|python-zero-tests|python-minimum-version|python-unlocked-requirements|python-unlocked-package|python-audit-clean|python-audit-vulnerable|node-test|node-zero-tests|node-only-failure)
+                directory="tests/fixtures/$FIXTURE" ;;
+              missing-config)
+                directory=$(mktemp -d .fleet-fixture.XXXXXX)
+                echo "sandbox=$directory" >> "$GITHUB_OUTPUT" ;;
+              node-tools)
+                [[ "$GITHUB_REPOSITORY" == tobyrosen/oss-workflows ]]
+                directory="tests/fixtures/$FIXTURE" ;;
+              scan-clean|scan-findings|projects-clean|projects-tests|projects-diagnostics|projects-advisory)
+                [[ "$GITHUB_REPOSITORY" == tobyrosen/oss-workflows ]]
+                directory=$(mktemp -d .fleet-fixture.XXXXXX)
+                echo "sandbox=$directory" >> "$GITHUB_OUTPUT"
+                python3 -I tests/fixtures/truth/seed.py "$FIXTURE" "$directory"
+                if [[ "$FIXTURE" == scan-* ]]; then
+                  echo "scans=true" >> "$GITHUB_OUTPUT"
+                else
+                  echo "projects=true" >> "$GITHUB_OUTPUT"
+                fi ;;
+              *) echo "::error::Unknown self-test fixture"; exit 1 ;;
+            esac
+          fi
+          if [[ -n "$FIXTURE" ]]; then mkdir "$RUNNER_TEMP/fleet-proof"; fi
+          echo "fixture=$FIXTURE" >> "$GITHUB_OUTPUT"
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
           cd "$directory"
-          if [[ -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg ||
+          if [[ "$FIXTURE" == scan-* ]]; then
+            echo "js=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$FIXTURE" == python-audit-vulnerable ||
+                -f pyproject.toml || -f requirements.txt || -f setup.py || -f setup.cfg ||
                 -f uv.lock || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
              { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; }; then
             echo "python=true" >> "$GITHUB_OUTPUT"
@@ -108,7 +185,7 @@ jobs:
             ':(glob)**/gradle.lockfile' ':(glob)**/packages.lock.json' ':(glob)**/conan.lock' \
             ':(glob)**/Package.resolved' ':(glob)**/renv.lock' ':(glob)**/pom.xml' "${exclude_fixtures[@]}")
           # This list drives the lockfile notice only. OSV detects its own scan inputs.
-          if [[ -z "$locks" ]]; then
+          if [[ -z "$FIXTURE" && -z "$locks" ]]; then
             manifests=$(git ls-files -- ':(glob)**/package.json' ':(glob)**/pyproject.toml' \
               ':(glob)**/Cargo.toml' ':(glob)**/go.mod' ':(glob)**/composer.json' "${exclude_fixtures[@]}")
             go_sums=$(git ls-files -- ':(glob)**/go.sum' "${exclude_fixtures[@]}")
@@ -119,7 +196,7 @@ jobs:
 
       - name: Check out trusted scan policy for pull requests
         id: scan-policy
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.scans == 'true') && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -130,12 +207,16 @@ jobs:
           policy=$(mktemp -d "$RUNNER_TEMP/fleet-ci-policy.XXXXXX")
           echo "directory=$policy" >> "$GITHUB_OUTPUT"
           git -c core.hooksPath=/dev/null worktree add --detach "$policy/base" "$BASE_SHA"
+          [[ "$(git -C "$policy/base" rev-parse HEAD)" == "$BASE_SHA" ]]
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Scan Git history with gitleaks
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        id: history
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.scans == 'true') && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SCANS: ${{ steps.project.outputs.scans }}
+        working-directory: ${{ steps.project.outputs.directory }}
         run: |
           version=8.21.2
           # SHA-256 values from the matching gitleaks release checksums file.
@@ -160,6 +241,15 @@ jobs:
           fi
           tar -xzf "$download/$archive" -C "$download" gitleaks
           args=(--no-banner --redact --exit-code 1)
+          if [[ "$SCANS" == true ]]; then
+            proof="$RUNNER_TEMP/fleet-proof"
+            "$download/gitleaks" version > "$proof/history.version"
+            status=0
+            "$download/gitleaks" git "${args[@]}" --report-format json --report-path "$proof/history.json" . \
+              2>&1 | tee "$proof/history.log" || status=$?
+            echo "$status" > "$proof/history.exit"
+            exit "$status"
+          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
             proposed_checkout=$PWD
@@ -192,16 +282,26 @@ jobs:
 
       - name: Prepare optional repo OSV-Scanner config
         id: osv-config
-        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.scans == 'true') }}
+        env:
+          SANDBOX: ${{ steps.project.outputs.sandbox }}
+          REVISION: ${{ steps.project.outputs.revision || github.sha }}
         run: |
-          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$GITHUB_SHA^{commit}"; then
+          config_dir=$(mktemp -d .fleet-ci-osv.XXXXXX)
+          echo "directory=$config_dir" >> "$GITHUB_OUTPUT"
+          if [[ -n "$SANDBOX" ]]; then
+            mkdir "$config_dir/python"
+            cp "$SANDBOX/uv.lock" "$config_dir/python/"
+            echo "python=--format=json --all-packages --output-file=$config_dir/python.json $config_dir/python" >> "$GITHUB_OUTPUT"
+            echo "npm=--format=json --all-packages --output-file=$config_dir/npm.json" >> "$GITHUB_OUTPUT"
+            cd "$SANDBOX"
+          fi
+          if [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$REVISION^{commit}"; then
             echo "::error::Cannot read the checked-out revision for OSV-Scanner"
             exit 1
           fi
           # The Docker action can read temporary configs inside the mounted workspace.
-          config_dir=$(mktemp -d .fleet-ci-osv.XXXXXX)
-          echo "directory=$config_dir" >> "$GITHUB_OUTPUT"
-          python3 -I - "$GITHUB_SHA" "$config_dir" <<'PY'
+          python3 -I - "$REVISION" "$GITHUB_WORKSPACE/$config_dir" <<'PY'
           import subprocess
           import sys
           from collections import deque
@@ -251,6 +351,7 @@ jobs:
           PY
 
       - name: Scan dependencies with OSV-Scanner
+        id: osv-python
         if: ${{ !cancelled() && steps.osv-config.outcome == 'success' }}
         uses: &osv-scanner google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
@@ -259,7 +360,7 @@ jobs:
             --allow-no-lockfiles
             --no-ignore
             --config /github/workspace/${{ steps.osv-config.outputs.directory }}/osv-scanner.toml
-            ./
+            ${{ steps.osv-config.outputs.python || './' }}
 
       - name: Set up uv
         id: uv-setup
@@ -267,6 +368,11 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
+
+      - name: Test Socket handling offline
+        id: socket-stub
+        if: ${{ !cancelled() && steps.uv-setup.outcome == 'success' && steps.project.outputs.fixture == 'scan-clean' }}
+        run: uv run --no-config --no-project --python 3.12 --with pyyaml==6.0.3 python -I tests/fixtures/truth/socket_stub.py
 
       - name: Select and install project Python
         id: python-setup
@@ -332,9 +438,11 @@ jobs:
           dirname "$python" >> "$GITHUB_PATH"
 
       - name: Bandit
-        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.python == 'true' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        id: bandit
+        if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.project.outputs.python == 'true' && (github.event_name != 'pull_request' || steps.project.outputs.fixture != '' || steps.scan-policy.outcome == 'success') }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/fleet-ci-bandit.XXXXXX")
@@ -473,7 +581,7 @@ jobs:
           main()
           PY
           }
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -z "$FIXTURE" ]]; then
             result=0
             echo "Checking Bandit with the base revision's policy"
             run_bandit "$SCAN_POLICY/base" || result=$?
@@ -487,8 +595,11 @@ jobs:
         id: python-audit-lock
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.python == 'true' }}
         working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
         run: |
           source=uv.lock
+          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then source=uv.fixture.lock; fi
           if [[ -f "$source" ]]; then
             lock=$(mktemp "$RUNNER_TEMP/fleet-ci-uv-lock.XXXXXX")
             cp -- "$source" "$lock"
@@ -502,6 +613,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-audit-lock.outcome == 'success' && steps.python-audit-lock.outputs.path != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
           AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
           AUDIT_LOCK_SHA: ${{ steps.python-audit-lock.outputs.sha }}
           AUDIT_PYTHON: "3.12"
@@ -565,18 +677,26 @@ jobs:
             uvx --no-config --python "$AUDIT_PYTHON" pip-audit --strict --disable-pip --no-deps \
               --requirement "$requirements" 2>&1 | tee -a "$log" || status=$?
           done
+          if [[ "$FIXTURE" == python-audit-vulnerable && "$status" == 1 ]] &&
+             grep -Eq '^h11[[:space:]]+0\.14\.0[[:space:]]+(GHSA-vqfr-h8mv-ghfj|PYSEC-2026-348|CVE-2025-43859)[[:space:]]' "$log"; then
+            echo "known-finding=true" >> "$GITHUB_OUTPUT"
+          fi
           exit "$status"
 
       - name: Remove temporary Python audit lock
+        id: remove-python-lock
         if: ${{ always() && steps.python-audit-lock.outputs.path != '' }}
         env:
           AUDIT_LOCK: ${{ steps.python-audit-lock.outputs.path }}
         run: rm -f -- "$AUDIT_LOCK"
 
       - name: Semgrep baseline and repository rules
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
+        id: semgrep
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.scans == 'true') && steps.uv-setup.outcome == 'success' && (github.event_name != 'pull_request' || steps.scan-policy.outcome == 'success') }}
         env:
+          SCANS: ${{ steps.project.outputs.scans }}
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
+        working-directory: ${{ steps.project.outputs.directory }}
         run: |
           semgrep=(uvx --no-config --python 3.12 semgrep@1.172.0 scan --metrics=off)
           rules=(--config p/python --config p/javascript --config p/typescript --config p/dockerfile --config p/github-actions)
@@ -673,22 +793,36 @@ jobs:
           # The security scanner has its own runtime and scans all project types.
           scan=("${common[@]}" "${rules[@]}" "${flags[@]}")
           result=0
-          "${semgrep[@]}" --error "${scan[@]}" . || result=$?
+          report=()
+          if [[ "$SCANS" == true ]]; then
+            proof="$RUNNER_TEMP/fleet-proof"
+            report=(--json --output="$proof/semgrep-first.json")
+          fi
+          "${semgrep[@]}" --error "${scan[@]}" "${report[@]}" . || result=$?
+          if [[ "$SCANS" == true ]]; then echo "$result" > "$proof/semgrep-first.exit"; fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # Match the push scan with the proposed rules and targeting policy.
             cd "$proposed_checkout"
-            "${semgrep[@]}" --error "${common[@]}" \
+            second=0
+            if [[ "$SCANS" == true ]]; then report=(--json --output="$proof/semgrep-proposed.json"); fi
+            "${semgrep[@]}" --error "${common[@]}" "${report[@]}" \
               --config p/python --config p/javascript --config p/typescript --config p/dockerfile \
-              --config p/github-actions "${proposed_rules[@]}" . || result=$?
+              --config p/github-actions "${proposed_rules[@]}" . || second=$?
+            if [[ "$SCANS" == true ]]; then echo "$second" > "$proof/semgrep-proposed.exit"; fi
+            if (( second )); then result=$second; fi
           fi
           exit "$result"
 
       - name: Check commit messages for session links
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && github.event_name == 'pull_request' }}
+        id: messages
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.scans == 'true') && (github.event_name == 'pull_request' || steps.project.outputs.scans == 'true') }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          BASE_SHA: ${{ steps.project.outputs.parent || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ steps.project.outputs.revision || github.event.pull_request.head.sha }}
+        working-directory: ${{ steps.project.outputs.directory }}
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" messages; fi
           if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Unexpected commit SHA"
             exit 1
@@ -699,13 +833,18 @@ jobs:
             exit 1
           fi
 
-
       - name: Require the caller's pre-commit configuration
+        id: required-config
         if: >-
           ${{ !cancelled() && steps.project.outcome == 'success' &&
+              (steps.project.outputs.fixture == '' || steps.project.outputs.fixture == 'missing-config' ||
+               steps.project.outputs.fixture == 'node-tools' || steps.project.outputs.projects == 'true') &&
               steps.project.outputs.pre-commit != 'true' &&
               !startsWith(github.workflow_ref, 'tobyrosen/oss-workflows/.github/workflows/ci.yml@') }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
         run: |
+          if [[ "$FIXTURE" == missing-config ]]; then source tests/fixtures/truth/capture.sh required-config; fi
           echo "::error::The caller must provide .pre-commit-config.yaml"
           exit 1
 
@@ -721,11 +860,17 @@ jobs:
         id: node-audit
         if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.js == 'true' }}
         env:
+          SCANS: ${{ steps.project.outputs.scans }}
           PROJECT_DIR: ${{ steps.project.outputs.directory }}
           OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
         run: |
           snapshot=$(mktemp -d "$RUNNER_TEMP/fleet-ci-node-audit.XXXXXX")
           trap 'rm -rf -- "$snapshot"' EXIT
+          if [[ "$SCANS" == true ]]; then
+            cd "$PROJECT_DIR"
+            PROJECT_DIR=.
+            [[ ! -e package-lock.json && ! -e npm-shrinkwrap.json ]]
+          fi
           git checkout-index --all --prefix="$snapshot/"
           cd "$snapshot/$PROJECT_DIR"
           if [[ -f pnpm-lock.yaml ]]; then
@@ -749,24 +894,57 @@ jobs:
                 echo "generated-lock=true" >> "$GITHUB_OUTPUT"
               fi
             fi
+            if [[ "$SCANS" == true ]]; then
+              proof="$RUNNER_TEMP/fleet-proof"
+              npm --version > "$proof/audit.version"
+              status=0
+              npm audit --audit-level=high --package-lock=true --ignore-scripts --json > "$proof/audit.json" || status=$?
+              echo "$status" > "$proof/audit.exit"
+              exit "$status"
+            fi
             npm audit --audit-level=high --package-lock=true --ignore-scripts
           fi
 
       - name: Scan generated npm lock with OSV-Scanner
+        id: osv-npm
         if: ${{ !cancelled() && steps.osv-config.outcome == 'success' && steps.node-audit.outputs.generated-lock == 'true' }}
         uses: *osv-scanner
         with:
           scan-args: |-
             --config /github/workspace/${{ steps.osv-config.outputs.directory }}/osv-scanner.toml
+            ${{ steps.osv-config.outputs.npm }}
             --lockfile ./${{ steps.osv-config.outputs.directory }}/package-lock.json
 
+      - name: Retain scanner reports for fixture assertions
+        id: reports
+        if: ${{ !cancelled() && steps.project.outputs.scans == 'true' }}
+        env:
+          CONFIG: ${{ steps.osv-config.outputs.directory }}
+          POLICY: ${{ steps.scan-policy.outputs.directory }}
+          SANDBOX: ${{ steps.project.outputs.sandbox }}
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        run: |
+          [[ -d "$CONFIG" && -f "$CONFIG/osv-scanner.toml" ]]
+          if [[ "$FIXTURE" == scan-findings ]]; then
+            [[ -s "$CONFIG/osv-scanner.toml" ]]
+            cmp "$SANDBOX/osv-scanner.toml" "$CONFIG/osv-scanner.toml"
+          else
+            [[ ! -e "$SANDBOX/osv-scanner.toml" && ! -s "$CONFIG/osv-scanner.toml" ]]
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ -f "$POLICY/base/.git" && -f "$POLICY/source/probe.py" ]]
+          fi
+          cp "$CONFIG"/{python,npm}.json "$RUNNER_TEMP/fleet-proof/"
+
       - name: Remove temporary OSV-Scanner inputs
+        id: remove-osv
         if: ${{ always() && steps.osv-config.outputs.directory != '' }}
         env:
           OSV_CONFIG_DIR: ${{ steps.osv-config.outputs.directory }}
         run: rm -rf -- "$OSV_CONFIG_DIR"
 
       - name: Remove temporary scan checkouts
+        id: remove-policy
         if: ${{ always() && steps.scan-policy.outputs.directory != '' }}
         env:
           SCAN_POLICY: ${{ steps.scan-policy.outputs.directory }}
@@ -779,6 +957,7 @@ jobs:
       - name: Install Node dependencies for pre-commit
         id: hooks-node-install
         if: ${{ !cancelled() && steps.hooks-node.outcome == 'success' && steps.project.outputs.pre-commit == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
         env: &audited-npm-lock
           AUDITED_NPM_LOCK: ${{ steps.node-audit.outputs.npm-lock }}
           AUDITED_NPM_LOCK_SHA: ${{ steps.node-audit.outputs.npm-lock-sha }}
@@ -828,34 +1007,78 @@ jobs:
           echo "$hooks/bin" >> "$GITHUB_PATH"
 
       - name: Structural and safety hooks
+        id: structural
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.hooks-node-install.outcome != 'failure' }}
         env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
           SKIP: trailing-whitespace,end-of-file-fixer,mixed-line-ending,markdownlint,markdownlint-fix,markdownlint-cli2,typos,ruff-format,prettier,rustfmt,ruff,ruff-check,pyright,eslint,tsc,clippy
-        run: pre-commit run --all-files --show-diff-on-failure
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" structural; fi
+          # pre-commit changes to the Git root before loading the config.
+          args=()
+          if [[ "$FIXTURE" == node-tools ]]; then args=(--config "$PWD/.pre-commit-config.yaml"); fi
+          pre-commit run "${args[@]}" --all-files --show-diff-on-failure
 
       - name: All pre-commit hooks (advisory)
+        id: style
         if: ${{ !cancelled() && steps.hooks-install.outcome == 'success' && steps.project.outputs.pre-commit == 'true' && steps.hooks-node-install.outcome != 'failure' }}
         continue-on-error: true
-        run: pre-commit run --all-files --show-diff-on-failure
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" style; fi
+          # pre-commit changes to the Git root before loading the config.
+          args=()
+          if [[ "$FIXTURE" == node-tools ]]; then args=(--config "$PWD/.pre-commit-config.yaml"); fi
+          pre-commit run "${args[@]}" --all-files --show-diff-on-failure
 
       - name: Check patch whitespace (advisory)
-        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        id: patch
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.project.outputs.fixture == '' || steps.project.outputs.projects == 'true') }}
         continue-on-error: true
-        run: git show --check --oneline --first-parent --diff-merges=first-parent HEAD
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: &fixture-env
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+        run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" patch; fi
+          git show --check --oneline --first-parent --diff-merges=first-parent HEAD
 
       # Hooks and builds may change the checkout. Each path starts from the source revision.
+
       - name: Restore checkout before Python checks
         id: python-checkout
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.python == 'true' }}
+        env: &restore-env
+          FIXTURE_REVISION: ${{ steps.project.outputs.revision }}
         run: &restore-checkout |
-          git reset --hard "$GITHUB_SHA"
+          revision="$GITHUB_SHA"
+          if [[ -n "$FIXTURE_REVISION" ]]; then
+            revision="$FIXTURE_REVISION"
+            # Force each restore to undo both tracked and untracked changes.
+            echo dirty >> setting.txt
+            touch untracked-canary
+          fi
+          git reset --hard "$revision"
           git clean -ffdx
+          if [[ -n "$FIXTURE_REVISION" ]]; then
+            [[ "$(git rev-parse HEAD)" == "$revision" && ! -e untracked-canary ]]
+            [[ -z "$(git status --porcelain)" ]]
+          fi
 
       - name: Install project dependencies
         id: python-install
         if: ${{ !cancelled() && steps.python-setup.outcome == 'success' && steps.python-checkout.outcome == 'success' && steps.python-audit-lock.outcome == 'success' && steps.python-audit.outcome != 'failure' }}
         working-directory: ${{ steps.project.outputs.directory }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
         run: |
+          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then
+            # Materialize the deliberately vulnerable test inputs in fixture mode.
+            cp -- pyproject.fixture.toml pyproject.toml
+            cp -- uv.fixture.lock uv.lock
+          fi
           if [[ -f uv.lock ]]; then
             UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --python "$FLEET_CI_PYTHON" --locked --all-extras
           else
@@ -876,6 +1099,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-install.outcome == 'success' && steps.python-audit-lock.outputs.path == '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
+          FIXTURE: ""
           AUDIT_LOCK: ""
           AUDIT_PYTHON: .venv/bin/python
         run: *audit-python
@@ -896,7 +1120,9 @@ jobs:
         id: lint
         if: ${{ !cancelled() && steps.python-tools.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" lint; fi
           export PATH="$PWD/.venv/bin:$PATH"
           status=0
           ruff check . || status=$?
@@ -904,9 +1130,12 @@ jobs:
           exit "$status"
 
       - name: Pyright type check
+        id: pyright
         if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" pyright; fi
           export PATH="$PWD/.venv/bin:$PATH"
           if [[ -f pyrightconfig.json ]] ||
              { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pyright\]' pyproject.toml; }; then
@@ -918,12 +1147,14 @@ jobs:
         if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
           ALLOW_NO_TESTS: ${{ inputs.allow-no-tests }}
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" test; fi
           export PATH="$PWD/.venv/bin:$PATH"
           files=$(git ls-files -- ':(glob)**/test_*.py' ':(glob)**/*_test.py' ':(glob)**/tests/**/*.py' ':(glob)**/test/**/*.py' \
             ':!tests/fixtures/**' ':!test/fixtures/**')
-          if [[ -n "$files" || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
+          if [[ -n "$FIXTURE" || -n "$files" || -f pytest.ini || -f .pytest.ini || -f pytest.toml || -f .pytest.toml ]] ||
              { [[ -f tox.ini ]] && grep -Eq '^\[pytest\]' tox.ini; } ||
              { [[ -f pyproject.toml ]] && grep -Eq '^\[tool\.pytest(\.ini_options)?\]' pyproject.toml; }; then
             status=0
@@ -946,7 +1177,9 @@ jobs:
         if: ${{ !cancelled() && steps.lint.outputs.status != '' }}
         working-directory: ${{ steps.project.outputs.directory }}
         continue-on-error: true
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" format; fi
           export PATH="$PWD/.venv/bin:$PATH"
           status=0
           ruff format --check . || status=$?
@@ -955,7 +1188,8 @@ jobs:
 
       - name: Restore checkout before Node checks
         id: node-checkout
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.js == 'true' && steps.project.outputs.scans != 'true' }}
+        env: *restore-env
         run: *restore-checkout
 
       - name: Set up Node
@@ -974,6 +1208,7 @@ jobs:
         run: *install-node-dependencies
 
       - name: Remove temporary npm audit lock
+        id: remove-lock
         if: ${{ always() && steps.node-audit.outputs.npm-lock != '' }}
         env: *audited-npm-lock
         run: rm -f -- "$AUDITED_NPM_LOCK"
@@ -983,8 +1218,10 @@ jobs:
         if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
         env: &node-manager
+          FIXTURE: ${{ steps.project.outputs.fixture }}
           PACKAGE_MANAGER: ${{ steps.node-install.outputs.manager }}
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" eslint; fi
           shopt -s nullglob
           flat=(eslint.config.*)
           legacy=(.eslintrc.*)
@@ -996,7 +1233,11 @@ jobs:
           if [[ "$PACKAGE_MANAGER" == yarn ]]; then
             yarn exec eslint --max-warnings=0 .
           else
-            ./node_modules/.bin/eslint --max-warnings=0 .
+            if [[ "$FIXTURE" == node-tools ]]; then
+              ./node_modules/.bin/eslint --max-warnings=0 --format json --output-file "$RUNNER_TEMP/fleet-proof/eslint.json" .
+            else
+              ./node_modules/.bin/eslint --max-warnings=0 .
+            fi
           fi
 
       - name: TypeScript type check
@@ -1005,6 +1246,7 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env: *node-manager
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" typescript; fi
           shopt -s nullglob
           type_script=$(node -p '["typecheck", "type-check", "check:types"].find(name => typeof require("./package.json").scripts?.[name] === "string") || ""')
           if [[ -n "$type_script" ]]; then
@@ -1029,7 +1271,11 @@ jobs:
             exit 0
           fi
           for config in "${configs[@]}"; do
-            "${compiler[@]}" --noEmit --project "$config"
+            if [[ "$FIXTURE" == node-tools ]]; then
+              "${compiler[@]}" --noEmit --project "$config" --listFiles
+            else
+              "${compiler[@]}" --noEmit --project "$config"
+            fi
           done
 
       - name: Build Node or Astro project
@@ -1038,6 +1284,7 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env: *node-manager
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" node-build; fi
           if node -e 'process.exit(typeof require("./package.json").scripts?.build === "string" ? 0 : 1)'; then
             "$PACKAGE_MANAGER" run build
           else
@@ -1054,6 +1301,7 @@ jobs:
         working-directory: ${{ steps.project.outputs.directory }}
         env: *node-manager
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" node-test; fi
           set -o pipefail
           files=$(git ls-files -- '*.test.*' '*.spec.*' 'test.*' 'test-*' 'test_*' ':(glob)**/test/**/*' ':(glob)**/tests/**/*' \
             ':(glob)**/__tests__/**/*' ':!tests/fixtures/**' ':!test/fixtures/**' | sed -nE '/\.(c|m)?(js|ts)x?$/p')
@@ -1094,7 +1342,9 @@ jobs:
         if: ${{ !cancelled() && steps.node-install.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.directory }}
         continue-on-error: true
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" prettier; fi
           shopt -s nullglob
           configs=(.prettierrc.* prettier.config.*)
           if [[ -x node_modules/.bin/prettier ]]; then
@@ -1107,6 +1357,8 @@ jobs:
       - name: Restore checkout before Go checks
         id: go-checkout
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.go == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *restore-env
         run: *restore-checkout
 
       - name: Set up Go
@@ -1114,21 +1366,28 @@ jobs:
         if: ${{ !cancelled() && steps.go-checkout.outcome == 'success' }}
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: go.mod
+          go-version-file: ${{ steps.project.outputs.directory }}/go.mod
+          cache: ${{ steps.project.outputs.fixture == '' }}
 
       - name: Build Go project
         id: go-build
         if: ${{ !cancelled() && steps.go-setup.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
         run: go build ./...
 
       - name: Run Go vet
         id: go-vet
         if: ${{ !cancelled() && steps.go-build.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
         run: go vet ./...
 
       - name: Run Go tests
+        id: go-test
         if: ${{ !cancelled() && steps.go-vet.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" go-test; fi
           log=$(mktemp)
           go test -json ./... | tee "$log"
           if [[ -n "$(git ls-files -- '*_test.go')" ]] && ! grep -Eq '"Action":"run".*"Test":' "$log"; then
@@ -1139,6 +1398,8 @@ jobs:
       - name: Restore checkout before Rust checks
         id: rust-checkout
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.rust == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *restore-env
         run: *restore-checkout
 
       - name: Set up Rust
@@ -1152,19 +1413,33 @@ jobs:
         id: rust-dependencies
         if: ${{ !cancelled() && steps.rust-setup.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.rust-dir }}
+        env:
+          PROJECTS: ${{ steps.project.outputs.projects }}
         run: |
           if grep -qi tauri Cargo.toml; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+            if [[ "$PROJECTS" == true ]]; then
+              for package in libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf; do
+                dpkg-query -W -f='${Status}' "$package" | grep -Fx 'install ok installed'
+              done
+              echo "installed=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Run Rust tests
         id: rust-test
         if: ${{ !cancelled() && steps.rust-dependencies.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.rust-dir }}
+        env:
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          PROJECTS: ${{ steps.project.outputs.projects }}
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" rust-test; fi
           log=$(mktemp)
-          cargo test --all-features | tee "$log"
+          flags=()
+          if [[ "$PROJECTS" == true ]]; then flags+=(--locked); fi
+          cargo test --all-features "${flags[@]}" | tee "$log"
           if { [[ -n "$(git ls-files -- ':(glob)**/tests/**/*.rs')" ]] ||
                git grep -qE '^[[:space:]]*#\[(test|tokio::test|async_std::test)(\]|[(])' -- '*.rs'; } &&
              ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then
@@ -1173,13 +1448,19 @@ jobs:
           fi
 
       - name: Run Clippy
+        id: clippy
         if: ${{ !cancelled() && steps.rust-test.outcome == 'success' }}
         working-directory: ${{ steps.project.outputs.rust-dir }}
-        run: cargo clippy --all-targets -- -D warnings
+        env: *fixture-env
+        run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" clippy; fi
+          cargo clippy --all-targets -- -D warnings
 
       - name: Restore checkout before PHP checks
         id: php-checkout
         if: ${{ !cancelled() && steps.project.outcome == 'success' && steps.project.outputs.php == 'true' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *restore-env
         run: *restore-checkout
 
       - name: Set up PHP
@@ -1194,20 +1475,31 @@ jobs:
       - name: Install PHP dependencies
         id: php-install
         if: ${{ !cancelled() && steps.php-setup.outcome == 'success' }}
-        run: composer install --no-interaction --prefer-dist
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
+        run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" php-install; fi
+          composer install --no-interaction --prefer-dist
 
       - name: Check PHP syntax and build
         id: php-build
         if: ${{ !cancelled() && steps.php-install.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" php-build; fi
           git ls-files -z -- '*.php' | xargs -0 -r -n 1 php -l
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["build"]) ? 0 : 1);'; then
             composer run-script --no-interaction build
           fi
 
       - name: Run PHP tests
+        id: php-test
         if: ${{ !cancelled() && steps.php-build.outcome == 'success' }}
+        working-directory: ${{ steps.project.outputs.directory }}
+        env: *fixture-env
         run: |
+          if [[ -n "$FIXTURE" ]]; then source "$GITHUB_WORKSPACE/tests/fixtures/truth/capture.sh" php-test; fi
           files=$(git ls-files -- '*Test.php' ':(glob)**/tests/**/*.php' ':(glob)**/test/**/*.php')
           if php -r 'exit(isset(json_decode(file_get_contents("composer.json"), true)["scripts"]["test"]) ? 0 : 1);'; then
             log=$(mktemp)
@@ -1220,6 +1512,47 @@ jobs:
           elif [[ -n "$files" || -f phpunit.xml || -f phpunit.xml.dist ]]; then
             vendor/bin/phpunit --fail-on-empty-test-suite
           fi
+
+      - name: Remove disposable fixture repository
+        id: remove-sandbox
+        if: ${{ always() && steps.project.outputs.sandbox != '' }}
+        env:
+          SANDBOX: ${{ steps.project.outputs.sandbox }}
+        run: |
+          [[ "$SANDBOX" =~ ^\.fleet-fixture\.[a-zA-Z0-9]{6}$ ]]
+          rm -rf -- "$SANDBOX"
+
+      - name: Record fixture job result
+        id: fixture-result
+        if: ${{ !cancelled() && steps.project.outputs.fixture != '' }}
+        env:
+          SOCKET_RESULT: ${{ needs.socket.result }}
+          SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          STEPS: ${{ toJSON(steps) }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          RESULT: ${{ job.status }}
+          NODE_TEST: ${{ steps.node-test.outcome }}
+          NODE_AUDIT: ${{ steps.node-audit.outcome }}
+          PRETTIER: ${{ steps.prettier.outcome }}
+          FIXTURE: ${{ steps.project.outputs.fixture }}
+          PYTHON_AUDIT: ${{ steps.python-audit.outcome }}
+          KNOWN_FINDING: ${{ steps.python-audit.outputs.known-finding }}
+        run: |
+          if [[ "$FIXTURE" == python-audit-clean && "$PYTHON_AUDIT" != success ]]; then
+            echo "::error::Expected the strict Python audit to pass"
+            exit 1
+          fi
+          if [[ "$FIXTURE" == python-audit-vulnerable ]]; then
+            if [[ "$PYTHON_AUDIT" != failure || "$KNOWN_FINDING" != true ]]; then
+              echo "::error::Expected the strict Python audit to report the known h11 advisory"
+              exit 1
+            fi
+            echo "Strict Python audit found the known advisory for h11 0.14.0"
+          fi
+          trap 'rm -rf -- "$RUNNER_TEMP/fleet-proof"' EXIT
+          python3 -I tests/fixtures/truth/verify.py
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+          echo "node-sequence=$NODE_TEST $NODE_AUDIT $PRETTIER" >> "$GITHUB_OUTPUT"
 
   socket:
     # GitHub withholds the API key from fork pull requests.

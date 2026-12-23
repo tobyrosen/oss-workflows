@@ -1,0 +1,10 @@
+repos:
+  - repo: local
+    hooks:
+      - id: installed-typescript
+        name: installed-typescript
+        language: system
+        entry: tests/fixtures/node-tools/node_modules/.bin/tsc --version
+        pass_filenames: false
+        always_run: true
+        verbose: true

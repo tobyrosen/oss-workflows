@@ -1,0 +1,7 @@
+[package]
+name = "fleet-check"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+fleet-math = { path = "math" }
